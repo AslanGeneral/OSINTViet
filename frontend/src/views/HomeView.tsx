@@ -28,6 +28,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigateTab, onHandoffToTo
   const { config } = useSiteConfig();
   const [latestArticles, setLatestArticles] = useState<Article[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedArticleForDrawer, setSelectedArticleForDrawer] = useState<Article | null>(null);
 
   useEffect(() => {
@@ -36,7 +37,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigateTab, onHandoffToTo
         // Explicit prompt requirement: 3-4 articles
         setLatestArticles(data.slice(0, 4));
       })
-      .catch((err) => console.error(err))
+      .catch((err) => setLoadError(err.message || 'Không tải được bài viết.'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -121,8 +122,14 @@ export const HomeView: React.FC<HomeViewProps> = ({ onNavigateTab, onHandoffToTo
           </div>
         )}
 
+        {!loading && loadError && (
+          <div className="p-4 border border-red-200 bg-red-50 text-center font-mono text-xs text-red-800">
+            {loadError}
+          </div>
+        )}
+
         {/* Empty state (renders null as requested) */}
-        {!loading && latestArticles.length === 0 && (
+        {!loading && !loadError && latestArticles.length === 0 && (
           <div className="p-12 border border-dashed border-gray-300 bg-gray-50 text-center font-mono text-base text-gray-500">
             null
           </div>

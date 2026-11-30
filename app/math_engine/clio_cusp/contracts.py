@@ -242,6 +242,7 @@ class EventInput(BaseModel):
     parent_indices: List[int] = Field(default_factory=list)
     negative_event_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     is_agitated: Optional[bool] = None
+    delay_days: float = Field(default=1.0, ge=0.0)
 
     @field_validator("probabilities")
     @classmethod

@@ -6,6 +6,7 @@ interface SiteConfigContextType {
   config: SiteConfig;
   updateConfig: (newCfg: Partial<SiteConfig>) => Promise<void>;
   loading: boolean;
+  error: string | null;
 }
 
 const defaultConfig: SiteConfig = {
@@ -28,32 +29,31 @@ const SiteConfigContext = createContext<SiteConfigContextType | undefined>(undef
 export const SiteConfigProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [config, setConfig] = useState<SiteConfig>(defaultConfig);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     fetchSiteConfig()
       .then((cfg) => {
-        if (cfg) setConfig(cfg);
+        setConfig(cfg);
+        setError(null);
       })
-      .catch((err) => console.warn('Could not load site config:', err))
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Không tải được cấu hình hiển thị');
+      })
       .finally(() => setLoading(false));
   }, []);
 
   const updateConfig = async (newCfg: Partial<SiteConfig>) => {
-    try {
-      const res = await apiUpdateSiteConfig(newCfg);
-      if (res && res.config) {
-        setConfig(res.config);
-      } else {
-        setConfig((prev) => ({ ...prev, ...newCfg }));
-      }
-    } catch (err) {
-      console.warn('Update site config fallback to local state:', err);
-      setConfig((prev) => ({ ...prev, ...newCfg }));
+    const res = await apiUpdateSiteConfig(newCfg);
+    if (!res || !res.config) {
+      throw new Error('Máy chủ không trả về cấu hình đã lưu.');
     }
+    setConfig(res.config);
+    setError(null);
   };
 
   return (
-    <SiteConfigContext.Provider value={{ config, updateConfig, loading }}>
+    <SiteConfigContext.Provider value={{ config, updateConfig, loading, error }}>
       {children}
     </SiteConfigContext.Provider>
   );

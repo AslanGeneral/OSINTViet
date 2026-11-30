@@ -18,6 +18,15 @@ COOLDOWN_SECONDS = 60.0          # [DT §6.2] COOLDOWN 60 giây
 HOT_SWAP_MAX_MS = 50.0           # [DT §6.2] hot-swap trong 50ms
 ERROR_STATE_HINTS = ("readtimeout", "timeout", "429", "503")
 
+
+def normalize_chat_completions_base(base_url: str) -> str:
+    """Return a base URL that ``/chat/completions`` can be appended to once."""
+    base = (base_url or "").strip().rstrip("/")
+    suffix = "/chat/completions"
+    if base.endswith(suffix):
+        base = base[: -len(suffix)]
+    return base.rstrip("/")
+
 # Nhóm role theo vai trò để áp Role Isolation Rule
 JUDGE_ROLES = {"judge", "judge_a", "judge_b", "elo_judge"}
 WORKER_ROLES = {"worker", "hyp_worker", "practical_critic", "theoretical_critic",
@@ -85,6 +94,9 @@ class SmartKeyPoolRouter:
         self._role_calls: Dict[str, int] = {}
         self._judge_models_in_use: set = set()
         self._worker_models_in_use: set = set()
+        # Model selected by the most recent call.  The workflow and the
+        # pipeline summary report this value instead of the configured default.
+        self.last_model: str = ""
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=30.0))
         self._load_endpoints()
 
@@ -95,16 +107,30 @@ class SmartKeyPoolRouter:
             try:
                 with open(pool_file, "r", encoding="utf-8") as f:
                     entries = json.load(f)
+                if not isinstance(entries, list):
+                    raise ValueError("keys_pool.json must contain a JSON list")
                 for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    base_url = normalize_chat_completions_base(str(e.get("base_url") or ""))
+                    api_key = str(e.get("api_key") or "").strip()
+                    model = str(e.get("model") or "").strip()
+                    if not (base_url and api_key and model):
+                        continue
+                    capabilities = e.get("capabilities") or ["worker", "judge"]
+                    if not isinstance(capabilities, list):
+                        capabilities = ["worker", "judge"]
                     self.endpoints.append(_Endpoint(
-                        name=e.get("name", e.get("base_url", "")),
-                        base_url=e.get("base_url", ""),
-                        api_key=e.get("api_key", ""),
-                        model=e.get("model", ""),
-                        capabilities=e.get("capabilities", ["worker", "judge"]),
+                        name=str(e.get("name") or base_url),
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=model,
+                        capabilities=capabilities,
                     ))
-                print(f"[KEY ROUTER] Nạp {len(self.endpoints)} endpoint từ keys_pool.json")
-                return
+                if self.endpoints:
+                    print(f"[KEY ROUTER] Nạp {len(self.endpoints)} endpoint từ keys_pool.json")
+                    return
+                print("[KEY ROUTER] keys_pool.json không có endpoint hợp lệ, chuyển sang .env")
             except Exception as e:
                 print(f"[KEY ROUTER] Lỗi đọc keys_pool.json, chuyển sang .env: {e}")
 
@@ -122,15 +148,35 @@ class SmartKeyPoolRouter:
         extra = [k.strip() for k in settings.EXTRA_API_KEYS.split(",") if k.strip()]
         for idx, entry in enumerate(extra, start=1):
             parts = entry.split("|")
-            if len(parts) == 3:
+            if len(parts) == 3 and all(part.strip() for part in parts):
                 self.endpoints.append(_Endpoint(
                     name=f"extra_api_{idx:02d}",
-                    base_url=parts[0], api_key=parts[1], model=parts[2],
+                    base_url=normalize_chat_completions_base(parts[0]),
+                    api_key=parts[1].strip(),
+                    model=parts[2].strip(),
                     capabilities=["worker", "judge"],
                 ))
+
+        # Unified API Distributor / single CLOUD_API_KEY fallback.  Without this
+        # branch _has_cloud_pool() could return True while the pool stayed empty.
+        cloud_key = settings.CLOUD_API_KEY.strip()
+        cloud_base = normalize_chat_completions_base(settings.CLOUD_API_BASE_URL)
+        cloud_model = settings.CLOUD_MODEL_NAME.strip()
+        if cloud_key and cloud_base and cloud_model:
+            self.endpoints.append(_Endpoint(
+                name="cloud_unified",
+                base_url=cloud_base,
+                api_key=cloud_key,
+                model=cloud_model,
+                capabilities=["worker", "judge"],
+            ))
+
         print(f"[KEY ROUTER] Nạp {len(self.endpoints)} endpoint từ .env")
         if not self.endpoints:
-            print("[KEY ROUTER] CẢNH BÁO: Pool trống — cần keys_pool.json hoặc GEMINI_API_KEYS trong .env")
+            raise RuntimeError(
+                "KEY ROUTER: Pool trống. Cần keys_pool.json, GEMINI_API_KEYS, "
+                "EXTRA_API_KEYS hoặc CLOUD_API_KEY/CLOUD_API_BASE_URL/CLOUD_MODEL_NAME."
+            )
 
     # ---------- UCB1 [DT §6.2] ----------
     def _ucb1_score(self, model: str, role: str) -> float:
@@ -179,23 +225,31 @@ class SmartKeyPoolRouter:
         capability = self._capability_for(role)
 
         # 1a. Nếu chỉ định model ưu tiên (ví dụ Attempt 2 đổi model hoặc Judge cố định)
+        #     Model ưu tiên vẫn phải tuân thủ Role Isolation Rule.
         if preferred_model:
             ordered = [e for e in self.endpoints
                        if e.model == preferred_model and e.available()
-                       and capability in e.capabilities]
-        else:
-            # 1b. UCB1 ranking + Role Isolation + tag năng lực
-            ordered = sorted(
-                [e for e in self.endpoints
-                 if capability in e.capabilities and e.available() and not self._isolation_fails(e, role)],
-                key=lambda e: self._ucb1_score(e.model, role),
-                reverse=True,
-            )
+                       and capability in e.capabilities
+                       and not self._isolation_fails(e, role)]
+            if ordered:
+                return ordered[0]
+
+        # 1b. UCB1 ranking + Role Isolation + tag năng lực
+        ordered = sorted(
+            [e for e in self.endpoints
+             if capability in e.capabilities and e.available() and not self._isolation_fails(e, role)],
+            key=lambda e: self._ucb1_score(e.model, role),
+            reverse=True,
+        )
         if not ordered:
-            # Mọi endpoint đều bận COOLDOWN theo rule isolation -> thử không lọc isolation
-            ordered = [e for e in self.endpoints
-                       if e.available() and capability in e.capabilities]
-        return ordered[0] if ordered else None
+            # Role Isolation is a hard contract, not a best-effort preference.
+            # Silently sharing a model between a Judge and the Workers under
+            # review would invalidate the tournament score.
+            raise RuntimeError(
+                "KEY ROUTER: Không còn endpoint nào thỏa Role Isolation cho "
+                f"role '{role}'. Cần thêm model độc lập cho Worker/Judge."
+            )
+        return ordered[0]
 
     async def call_worker(self, role: str, system_prompt: str, user_prompt: str,
                           preferred_model: Optional[str] = None, temperature: float = 0.4) -> str:
@@ -218,6 +272,9 @@ class SmartKeyPoolRouter:
             endpoint = self._pick_open_endpoint(role, preferred_model)
             if endpoint is None:
                 raise RuntimeError(f"KEY ROUTER: Pool không còn endpoint khả dụng cho role '{role}'")
+            # Report the model that was actually attempted, not the
+            # constructor default.  A later failover overwrites this value.
+            self.last_model = endpoint.model
             swap_started = time.time()
             try:
                 res = await self._http.post(

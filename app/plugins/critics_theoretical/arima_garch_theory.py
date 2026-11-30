@@ -28,8 +28,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _load_artifact() -> StatsArtifact | None:
-    path = os.getenv("ARIMA_GARCH_STATS_PATH", "").strip()
+def _load_artifact(
+    artifact_path: str | None = None,
+) -> StatsArtifact | None:
+    path = str(
+        artifact_path or os.getenv("ARIMA_GARCH_STATS_PATH", "")
+    ).strip()
     if not path:
         return None
     file_path = Path(path)
@@ -39,8 +43,14 @@ def _load_artifact() -> StatsArtifact | None:
     return StatsArtifact.model_validate(payload)
 
 
-def _record_invocation(evidence: Dict[str, Any], parameters: Dict[str, Any]) -> None:
-    directory = os.getenv("ARIMA_GARCH_INVOCATION_DIR", "").strip()
+def _record_invocation(
+    evidence: Dict[str, Any],
+    parameters: Dict[str, Any],
+    invocation_dir: str | None = None,
+) -> None:
+    directory = str(
+        invocation_dir or os.getenv("ARIMA_GARCH_INVOCATION_DIR", "")
+    ).strip()
     if not directory:
         return
     target = Path(directory)
@@ -62,6 +72,10 @@ def _record_invocation(evidence: Dict[str, Any], parameters: Dict[str, Any]) -> 
 
 async def arima_garch_theory(
     parameters: Dict[str, Any] | None = None,
+    *,
+    artifact_path: str | None = None,
+    stats_path: str | None = None,
+    invocation_dir: str | None = None,
     **_: Any,
 ) -> Dict[str, Any]:
     """Legacy ARIMA-GARCH evidence loader.
@@ -73,7 +87,9 @@ async def arima_garch_theory(
     """
     parameters = parameters or {}
     try:
-        artifact = _load_artifact()
+        # ``artifact_path`` is also accepted because the universal pipeline
+        # passes one shared theory context to every registered plugin.
+        artifact = _load_artifact(stats_path or artifact_path)
     except Exception as exc:
         return {
             "status": "ERROR",
@@ -128,7 +144,7 @@ async def arima_garch_theory(
             "có điều kiện, không phải bằng chứng nhân quả."
         ),
     }
-    _record_invocation(evidence, parameters)
+    _record_invocation(evidence, parameters, invocation_dir)
     return evidence
 
 

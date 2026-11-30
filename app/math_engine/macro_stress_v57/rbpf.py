@@ -72,6 +72,7 @@ def run_rbpf_rts(
 
         a = _select_transition(calib.a_comp, regimes)  # (P, dim, dim)
         x_pred = np.einsum("pij,pj->pi", a, x)
+        x_pred[:, :r] += calib.var_intercept[None, :]
         p_pred = np.einsum("pij,pjk,plk->pil", a, p, a) + q[regimes]
         p_pred = 0.5 * (p_pred + p_pred.transpose(0, 2, 1))
 

@@ -42,6 +42,59 @@ class MacroQuantitativeEngine:
             return "QE"
         return "YE"
 
+    @staticmethod
+    def _psi_weights(
+        ar_params: np.ndarray,
+        ma_params: np.ndarray,
+        d_order: int,
+        horizon: int,
+    ) -> np.ndarray:
+        """Return the MA(infinity) coefficients of the ARIMA reduced form.
+
+        For ``phi(L) (1-L)^d y_t = theta(L) eps_t`` the forecast error at
+        horizon ``h`` is ``sum_{j=0}^{h-1} psi_j eps_{t+h-j}``.  The returned
+        vector starts at ``psi_0 = 1`` and has length ``horizon``.
+        """
+        ar_poly = np.r_[1.0, -np.asarray(ar_params, dtype=float)]
+        for _ in range(int(d_order)):
+            ar_poly = np.convolve(ar_poly, np.array([1.0, -1.0]))
+        ma_poly = np.r_[1.0, np.asarray(ma_params, dtype=float)]
+
+        psi = np.zeros(int(horizon), dtype=float)
+        if psi.size == 0:
+            return psi
+        psi[0] = 1.0
+        for j in range(1, psi.size):
+            value = float(ma_poly[j]) if j < ma_poly.size else 0.0
+            for i in range(1, min(j, ar_poly.size - 1) + 1):
+                # (1 - phi_1 L - ...) psi(L) = theta(L), so the AR terms
+                # move to the right-hand side with a minus sign.
+                value -= float(ar_poly[i]) * float(psi[j - i])
+            psi[j] = value
+        return psi
+
+    @staticmethod
+    def _cumulative_forecast_variance(
+        psi: np.ndarray,
+        conditional_variances: np.ndarray,
+    ) -> np.ndarray:
+        """Combine GARCH conditional variances with ARIMA psi weights.
+
+        ``conditional_variances[h-1]`` is ``E_t[sigma^2_{t+h}]``.  The
+        ``h``-step forecast error variance is
+        ``sum_{j=0}^{h-1} psi_j^2 * E_t[sigma^2_{t+h-j}]``.
+        """
+        psi = np.asarray(psi, dtype=float)
+        variances = np.asarray(conditional_variances, dtype=float)
+        if psi.size != variances.size:
+            raise ValueError("psi and conditional_variances must have equal length")
+        cumulative = np.empty_like(variances)
+        for h in range(variances.size):
+            cumulative[h] = sum(
+                psi[j] ** 2 * variances[h - j] for j in range(h + 1)
+            )
+        return cumulative
+
     def fit_and_forecast(self, dates: list, values: list, series_name: str = "Indicator") -> QuantitativeForecastResponse:
         """
         Thực thi quy trình: Auto-ARIMA -> Residual Extraction -> GARCH(1,1) -> Forecast Bounds
@@ -69,11 +122,21 @@ class MacroQuantitativeEngine:
         )
         p, d, q = auto_model.order
         
-        # Fit lại bằng statsmodels để lấy residuals sạch
+        # Fit lại bằng statsmodels để lấy residuals sạch.  ``resid`` chứa cả
+        # các giá trị trước burn-in (và có thể là NaN); GARCH/ARCH test chỉ
+        # được nhìn thấy phần hậu burn-in hữu hạn.
         arima_fitted = ARIMA(series, order=(p, d, q)).fit()
-        residuals = arima_fitted.resid
+        burn = int(getattr(arima_fitted, "loglikelihood_burn", 0) or 0)
+        residuals = np.asarray(arima_fitted.resid, dtype=float)
+        if burn > 0:
+            residuals = residuals[burn:]
+        residuals = residuals[np.isfinite(residuals)]
+        if residuals.size < 10:
+            raise ValueError(
+                "ARIMA residuals sau burn-in quá ngắn để kiểm định ARCH/GARCH."
+            )
 
-        # 3. Kiểm định ARCH Effect trên phần dư
+        # 3. Kiểm định ARCH Effect trên phần dư hậu burn-in
         # Lagrange Multiplier (LM) test
         lm_test = het_arch(residuals)
         arch_pvalue = float(lm_test[1])
@@ -87,11 +150,24 @@ class MacroQuantitativeEngine:
         garch = arch_model(res_scaled, vol="Garch", p=1, q=1, mean="Zero", rescale=False)
         garch_fitted = garch.fit(disp="off")
         
-        # Dự báo phương sai h bước tiếp theo
+        # Dự báo phương sai có điều kiện h bước tiếp theo
         garch_forecast = garch_fitted.forecast(horizon=self.forecast_steps)
-        # Scale ngược lại variance và tính độ lệch chuẩn (volatility = sigma)
-        forecast_variance = garch_forecast.variance.iloc[-1].values / (100 ** 2)
-        forecast_volatility = np.sqrt(np.maximum(forecast_variance, 1e-6))
+        # Scale ngược lại variance
+        conditional_variance = (
+            garch_forecast.variance.iloc[-1].values / (100 ** 2)
+        )
+        # Sai số dự báo h bước là tổng có trọng số psi^2 của các phương sai
+        # có điều kiện, không phải phương sai một bước.
+        psi = self._psi_weights(
+            arima_fitted.arparams,
+            arima_fitted.maparams,
+            int(d),
+            self.forecast_steps,
+        )
+        forecast_variance = self._cumulative_forecast_variance(
+            psi, conditional_variance
+        )
+        forecast_volatility = np.sqrt(np.maximum(forecast_variance, 1e-12))
 
         # Tính Persistence: alpha + beta
         alpha = garch_fitted.params.get("alpha[1]", 0.0)

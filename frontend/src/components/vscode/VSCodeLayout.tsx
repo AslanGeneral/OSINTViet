@@ -40,15 +40,21 @@ export const VSCodeLayout: React.FC<VSCodeLayoutProps> = ({
   const [mode, setMode] = useState<PipelineMode>('dual');
   const [output, setOutput] = useState<PipelineOutput | null>(null);
   const [loading, setLoading] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
   const [activeActivity, setActiveActivity] = useState<'explorer' | 'pipeline' | 'settings'>('explorer');
 
   const handleRunPipeline = async (req: PipelineRunRequest) => {
     setLoading(true);
+    setRunError(null);
+    setOutput(null);
     try {
       const res = await runPipelineV2(req);
       setOutput(res);
+      if (res.status === 'failed') {
+        setRunError(res.error?.message || 'Pipeline trả về trạng thái thất bại.');
+      }
     } catch (err: any) {
-      console.error('Run pipeline error:', err);
+      setRunError(err?.message || 'Không gọi được Pipeline V2.');
     } finally {
       setLoading(false);
     }
@@ -218,7 +224,7 @@ export const VSCodeLayout: React.FC<VSCodeLayoutProps> = ({
 
         {/* Central Main Editor Pane (OutputViewer - output trình bày ra chính giữa) */}
         <div className="flex-1 flex flex-col overflow-hidden">
-          <OutputViewer output={output} loading={loading} />
+          <OutputViewer output={output} loading={loading} error={runError} />
         </div>
 
       </div>
@@ -230,7 +236,9 @@ export const VSCodeLayout: React.FC<VSCodeLayoutProps> = ({
             <GitBranch className="w-3 h-3" />
             <span>main*</span>
           </span>
-          <span className="hidden sm:inline">0 Errors, 0 Warnings</span>
+          <span className="hidden sm:inline">
+            {output?.status ? `Status: ${output.status}` : 'Chưa chạy'}
+          </span>
           <span>•</span>
           <span className="uppercase">Mode: {mode}</span>
         </div>
@@ -238,7 +246,9 @@ export const VSCodeLayout: React.FC<VSCodeLayoutProps> = ({
         <div className="flex items-center space-x-3 text-[10px]">
           <span className="hidden sm:inline">UTF-8</span>
           <span className="hidden sm:inline">Python 3.12 (.venv)</span>
-          <span className="bg-white/20 px-1.5 rounded">HMAC Attested</span>
+          <span className="bg-white/20 px-1.5 rounded">
+            {output ? `${output.warnings.length} warning(s)` : 'No run'}
+          </span>
         </div>
       </div>
 

@@ -162,6 +162,7 @@ def event_layer(
     active = [event for event in events if int(event.day) == int(day)]
     records: List[Dict[str, Any]] = []
     increments: List[float] = []
+    delayed_increments: List[tuple[float, float]] = []
     total_impact = 0.0
 
     for event in active:
@@ -177,6 +178,9 @@ def event_layer(
         increment = kernel_penalty_increment(impact) if impact > 0.0 else 0.0
         if increment > 0.0:
             increments.append(increment)
+            delayed_increments.append(
+                (increment, float(event.delay_days))
+            )
         total_impact += impact
         records.append(
             {
@@ -200,6 +204,8 @@ def event_layer(
     ig_increment = max(0.0, float(omega_total)) * 1e-2
     if ig_increment > 0.0:
         increments.append(ig_increment)
+        # The interest-group channel has no event-level publication delay.
+        delayed_increments.append((ig_increment, 1.0))
 
     remediation = [
         (float(item.amount), float(item.age_days)) for item in params.events.remediation
@@ -213,11 +219,12 @@ def event_layer(
         accumulated_bias=previous_bias,
         lambda_cpt=penalty_cpt,
     )
-    # A one-day publication delay activates the prospect-theory bias floor.
-    delayed = [(value, 1.0) for value in increments]
+    # Each event carries its own publication delay.  A zero-delay event has
+    # no prospect-theory bias contribution; the old hardcoded one-day delay
+    # ignored the event contract.
     bias = update_accumulated_bias(
         previous=previous_bias,
-        delayed_increments=delayed,
+        delayed_increments=delayed_increments,
         theta_bias=params.events.theta_bias,
         delay_rate=params.events.delay_rate,
     )

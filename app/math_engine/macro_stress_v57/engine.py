@@ -364,6 +364,10 @@ class MacroStressEngineV57:
                 ),
             },
             "tail_risk": tail_rows,
+            "optimal_policy_u": [
+                round(float(value), 6) for value in optimal_policy_u
+            ],
+            "pi_stress_regime2": round(float(pi_stress), 6),
             "wasserstein": {
                 **wasserstein,
                 "method": "weighted_pc1_greedy_kantorovich_medoids",

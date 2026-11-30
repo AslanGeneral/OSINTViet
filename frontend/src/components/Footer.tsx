@@ -3,7 +3,11 @@ import { useLanguage } from '../context/LanguageContext';
 import { useSiteConfig } from '../context/SiteConfigContext';
 import { Shield, GitBranch, Cpu, Award } from 'lucide-react';
 
-export const Footer: React.FC = () => {
+interface FooterProps {
+  onNavigateTab?: (tab: 'home' | 'articles' | 'tool' | 'admin' | 'guide' | 'about') => void;
+}
+
+export const Footer: React.FC<FooterProps> = ({ onNavigateTab }) => {
   const { language, t } = useLanguage();
   const { config } = useSiteConfig();
 
@@ -59,6 +63,26 @@ export const Footer: React.FC = () => {
             © 2026 {config.site_title || 'OSINT Monitor'} — Sáng kiến Bảo vệ Ngân sách Dân sinh Nguồn mở.
           </div>
           <div className="flex items-center space-x-4">
+            {onNavigateTab && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('guide')}
+                  className="hover:text-gray-300 transition-colors underline"
+                >
+                  Pipeline V2 Guide
+                </button>
+                <span>•</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('about')}
+                  className="hover:text-gray-300 transition-colors underline"
+                >
+                  About
+                </button>
+                <span>•</span>
+              </>
+            )}
             <span className="hover:text-gray-400 transition-colors">Apache 2.0 / MIT Open Access</span>
             <span>•</span>
             <span className="hover:text-gray-400 transition-colors">ProbLog Verification Active</span>

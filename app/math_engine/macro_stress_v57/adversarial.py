@@ -105,6 +105,7 @@ class AdversarialShockEngine:
                 shock_effect[:r] += self.calib.b_eps @ decay
             shock_effect[:r] += self.calib.b_u @ policy
             state = a @ state + shock_effect
+            state[:r] += self.calib.var_intercept
             observed = self.calib.y_mean + self.calib.y_std * (
                 self.calib.lambda_tilde @ state
             )

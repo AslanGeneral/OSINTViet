@@ -97,11 +97,16 @@ risk-management system. The most important qualifications are:
   fit can replace it without changing the JSON contract.
 - The firm-level micro satellite is a deterministic **synthetic fixture** unless
   a real Arrow IPC firm table is supplied. The artifact records the mode.
-- The optional `optimal_policy_u` is not exposed by the hashed macro artifact.
-  The pipeline adapter passes a zero vector and records that choice as an
-  assumption.
+- The macro artifact publishes `optimal_policy_u` and `pi_stress_regime2`.
+  They are descriptive statistics of the simulated active branch, not
+  estimated structural policy parameters, and the pipeline adapter forwards
+  the published values rather than substituting zeros.
 - The S6 universal orchestrator is an LLM-driven layer. Its output can vary
   between runs even when the deterministic stages are identical.
+- `app/matraix_sim/` is a deterministic synthetic survey demo, not a field
+  survey or an LLM interview. Every persona, response, and aggregate carries
+  `data_source: "mock"` and `is_synthetic: true`; an empty result set raises
+  instead of producing a neutral aggregate.
 
 ---
 
@@ -114,7 +119,7 @@ risk-management system. The most important qualifications are:
 | `app/pipeline_v2/` | Seven-stage pipeline, contracts, classifier, cache log, revalidation, mode routing, macro adapter, micro channel engine, CLI and HTTP surface |
 | `app/math_engine/macro_stress_v57/` | Layer 0 to Layer 6 macro engine: calibration, RBPF/RTS, regimes, adversarial search, simulation, gatekeeper, GFEVD, satellites, micro downscaling |
 | `app/math_engine/micro_household/` | Price projection, QUAIDS, index numbers, BPP income process, Carroll-Toche buffer stock, EGM, HANK classification, Merton share, FGT/VEP |
-| `app/math_engine/clio_cusp/`, `app/matraix_sim/` | Separate CLIO-CUSP kernel and simulation code; not part of the pipeline v2 macro/micro path |
+| `app/math_engine/clio_cusp/`, `app/matraix_sim/` | Separate CLIO-CUSP kernel and synthetic MatrAIx survey demo; not part of the pipeline v2 macro/micro path. MatrAIx outputs are labelled `data_source: "mock"`, `is_synthetic: true` |
 | `app/orchestrator/` | Universal Co-Scientist pipeline, CEGAR loop, tournament DAG |
 | `app/logic_engine/` | Dynamic ProbLog scanner |
 | `app/sandbox/` | Sandbox runner and HMAC attestation |
@@ -427,6 +432,23 @@ interest rate, exchange rate, credit, exports, imports, fiscal policy, and so
 on). The default negative lexicon blocks advertising, promotion, PR, and
 unverified-rumour language.
 
+**Trading Economics provenance.** `TradingEconomicsScraper` parses the country
+indicator tables with BeautifulSoup and labels every response with
+`data_source`:
+
+| Value | Meaning |
+|---|---|
+| `live` | Parsed from a page fetched during this call |
+| `cache` | A previous successful live snapshot held in process memory |
+| `unavailable` | No successful snapshot exists; `stocks` and `indicators` are empty and `error` explains why |
+
+There are no bundled synthetic defaults. If the page cannot be fetched, the
+table cannot be parsed, or no indicator or stock row is found, the scrape fails
+explicitly. `get_parameters_for_country()` returns the cached snapshot when one
+exists and otherwise returns the explicit empty `unavailable` state. A failed
+refresh keeps serving the last good snapshot as `cache` and includes the failure
+in `error`; it never substitutes fabricated numbers.
+
 ### 4.2 S2: classifier
 
 The classifier is advisory. It combines a deterministic term score with an
@@ -548,8 +570,8 @@ The read-only micro payload contains:
 {
   "F_medoids_terminal": [...],
   "cluster_weights_q": [...],
-  "optimal_policy_u": [0.0, 0.0, 0.0],
-  "pi_stress_regime2": <stress_probability_last or 0.0>,
+  "optimal_policy_u": [<published active-branch mean bills, delta_res, omo>],
+  "pi_stress_regime2": <terminal active-branch regime-1 share>,
   "macro_snapshot": {
     "core_series": {...},
     "active": {...},
@@ -561,10 +583,10 @@ The read-only micro payload contains:
 }
 ```
 
-The zero policy vector is an explicit assumption, not an estimate. The adapter
-records a warning saying so. `pi_stress_regime2` is the artifact's
-`nowcast.regime.stress_probability_last`, not a separately estimated policy
-stress.
+`optimal_policy_u` has exactly three finite entries. If either published field
+is missing, the adapter raises `MacroEngineError`; it does not substitute a
+zero vector or a nowcast proxy. `pi_stress_regime2` is the terminal share of
+valid active-branch particles in regime 1.
 
 **Micro engine.** `MicroChannelEngine` merges the explicit household profile
 over the profile parsed from personal context and runs the seven configured
@@ -593,11 +615,23 @@ purged.
 - If `require_external_support=true`, at least one macro claim must cite an
   external source, not only cache entries.
 
-The `grounding_similarity_threshold` field exists in
-`config/pipeline_v2.json` and in the config model, but the current
-`Revalidator._grounding()` does not use it. Grounding is an ID/citation check,
-not a similarity check. This is documented here so operators do not mistake the
-field for an active threshold.
+Grounding is an ID/citation check plus a semantic check. When a claim or a
+sourced micro mechanism cites one or more cache entries, S5 embeds the claim and
+the cited entries and requires the maximum similarity to reach
+`grounding_similarity_threshold = 0.62`:
+
+```text
+sim(text, entry) = (cosine(embed(text), embed(entry)) + 1) / 2
+score(item)      = max over cited entries of sim(item, entry)
+pass             = score(item) >= 0.62
+```
+
+If embeddings are unavailable, the same pair is checked with token-overlap
+Jaccard at `lexical_overlap_threshold = 0.18`, and the check method records the
+degraded path. A claim whose support is only an external citation (for example
+`https://...`) has no cache entry to compare and is not rejected by the
+similarity rule; it still has to pass the citation-prefix check. Failure
+excerpts and warnings are passed through `redact_secrets()`.
 
 #### Consistency
 
@@ -609,7 +643,7 @@ If embeddings are available:
 ```text
 sim(text, entry) = (cosine(embed(text), embed(entry)) + 1) / 2
 score(item)      = max over entries of sim(item, entry)
-threshold        = 0.28
+threshold        = 0.62
 ```
 
 If embeddings are unavailable, the fallback is token-overlap Jaccard after
@@ -666,9 +700,12 @@ LLM-driven. The pipeline has seven conceptual stages:
    rules.
 2. **Multi-model worker pool.** At least four workers generate hypotheses.
    Judges do not generate hypotheses.
-3. **Embedding proximity and negative constraints.** Candidate hypotheses are
-   compared for mode collapse, and negative constraints from the blackboard are
-   injected into subsequent prompts.
+3. **Embedding proximity and negative constraints, exactly once per run.**
+   Candidate hypotheses are compared for mode collapse. A hypothesis whose
+   similarity to a historical negative lesson exceeds `0.85` is marked
+   `REBRANCH_REQUIRED` and removed from the candidate list; if no hypothesis
+   survives, the run fails closed. Missing embeddings for this check raise an
+   error instead of skipping the constraint test.
 4. **Dual critic and dynamic fuzzy Prolog.** A practical critic and a theoretical
    critic evaluate each hypothesis. The theoretical critic also proposes
    numerical bounds for the sandbox. The ProbLog scanner computes a viability
@@ -677,9 +714,12 @@ LLM-driven. The pipeline has seven conceptual stages:
    Two or more judges compare hypotheses. Elo ratings are updated, hybrid fitness
    is computed, and the best parents are recombined.
 6. **Universal parameter forcing sandbox and HMAC attestation.** The hypothesis
-   is converted into a runnable check. Only an exit code of zero with all
-   declared bounds satisfied earns an HMAC-SHA256 receipt and `verified_*`
-   facts.
+   is converted into a runnable check. Attempt 1 lets UCB1 select the model.
+   Attempt 2 requests a different model from the available pool and injects the
+   previous stdout/stderr; if no alternative exists, the trace records
+   `MODEL_SWITCH_UNAVAILABLE`. Only exit code zero, `"passed": true`,
+   `"all_bounds_satisfied": true`, finite metrics, and all declared bounds
+   satisfied earn an HMAC-SHA256 receipt and `verified_*` facts.
 7. **JSON-schema normalization and Pareto export.** The final hypotheses are
    normalized to the output schema and exported with their fitness, Evidential
    Value, and risk metadata.
@@ -725,6 +765,26 @@ The numerical-divergence check groups numbers by unit, computes the coefficient
 of variation `CV = std / mean` for each unit with at least two values, and flags
 `DATA_CONFLICT_WARNING` when any `CV > 0.35`.
 
+Number parsing accepts Vietnamese and English grouping conventions without
+silently rescaling: `1.200,5` and `1,200.5` both mean 1200.5, `1.200` means
+1200, `0.125` means 0.125, and multi-separator values such as `1.234.567,8` are
+parsed as one number before the CV is computed.
+
+#### 4.6.2b Vector-space isolation
+
+Cosine distance is only meaningful inside one provider/model space. The engine
+derives its collection name as:
+
+```text
+space      = "<provider>:<cohere_model or ollama_model>"
+collection = "<CHROMA_COLLECTION_NAME>__<sha256(space)[:10]>"
+```
+
+When the provider or model changes, the engine opens the collection for the new
+space and recomputes the positive/negative anchors. It never compares anchors or
+documents across spaces. The previous shared collection is intentionally not
+queried, so switching models requires re-ingesting documents.
+
 #### 4.6.3 ProbLog scoring
 
 For hypothesis `H`, the scanner builds a dynamic ProbLog program from the
@@ -736,7 +796,12 @@ session ontology:
   contributes a `conflict` clause;
 - predicates outside the ontology's allowed set are dropped;
 - missing predicates used by a rule receive prior `0.001`;
-- inference runs in a separate process with a 2.0-second timeout.
+- a program with no usable positive rule is rejected without running ProbLog,
+  because `viable(H)` could not be proved;
+- inference runs in a dedicated killable child process with a 2.0-second
+  timeout. On timeout the child is killed, the result is `TIMEOUT`, and no score
+  is fabricated. A shared executor is not used, so one hung program cannot
+  block later hypotheses.
 
 The net score is:
 
@@ -769,9 +834,13 @@ weight = clip(base_weight * 0.60, 0.01, 0.99)
 The default base weight is `0.99` and the decay factor is
 `NEGATIVE_MEMORY_DECAY_FACTOR = 0.60`. If the same `constraint_id` appears again,
 the stronger rule is kept, so the decay is not applied repeatedly. The compiled
-file is `verifier_compiled_memory.json` by default.
+file is `verifier_compiled_memory.json` by default, but every pipeline run
+passes an explicit run-scoped path to the compiler and the ProbLog scanner; the
+module-level default is only used by standalone tools. Two concurrent runs
+therefore cannot read or overwrite each other's compiled memory. Writes use a
+temporary file followed by `os.replace`.
 
-#### 4.6.5 UCB1 model selection
+#### 4.6.5 UCB1 model selection and role isolation
 
 For role `r` and model `m`, let `n_mr` be the number of trials of `m` in role
 `r`, `n_r` the total trials in that role, and `mu_mr` the success rate. The
@@ -783,6 +852,17 @@ UCB1(m, r) = mu_mr + 1.0 * sqrt(ln(n_r + 1) / n_mr)
 
 An untried model has score `+inf`, so it is selected first. The exploration
 constant is `UCB1_EXPLORATION_C = 1.0`.
+
+Role isolation is a hard contract, not a preference:
+
+- a judge may not use a model that generated or reviewed a hypothesis in the
+  current run;
+- a worker may not use a model currently assigned to a judge;
+- a requested `preferred_model` is used only when it also satisfies isolation;
+- if no endpoint satisfies isolation and the capability tag, the router raises
+  instead of silently sharing a model;
+- `last_model` records the model that was actually attempted, and
+  `JsonEnforcingRouter.last_model` reads it live from the inner router.
 
 #### 4.6.6 Elo and hybrid fitness
 
@@ -808,10 +888,19 @@ The 0.5/0.5 weighting is the default `alpha` in `compute_hybrid_fitness()`.
 
 #### 4.6.7 Sandbox attestation
 
-A sandbox result is attested only when both conditions hold:
+A sandbox result is attested only when all conditions hold:
 
 1. the process exit code is zero;
-2. every declared metric lies inside its `MetricBoundSpec`.
+2. the last stdout line parses as one JSON object;
+3. `"passed": true` and `"all_bounds_satisfied": true` are present as booleans;
+4. `computed_metrics` is an object with finite values;
+5. every declared metric lies inside its `MetricBoundSpec`.
+
+The repair loop records `model_history` with the preferred and resolved model
+for each attempt. A second attempt requests a model that has not been used in
+the same hypothesis. When the endpoint pool has no such model, the loop keeps
+running but appends `MODEL_SWITCH_UNAVAILABLE` to `stderr_trace`, so the audit
+shows that test-time model scaling was not actually possible.
 
 The receipt is:
 
@@ -834,6 +923,19 @@ reference local-Ollama run takes about 20 minutes. On timeout, the pipeline
 keeps the S4 engine results, sets `orchestration = null`, adds a warning, and
 returns `ok_with_warnings`. On any other S6 failure, the same fallback applies
 with the exception message in `warnings`.
+
+S6 receives its run-scoped paths through the constructor:
+`theory_context` (macro artifact path and invocation directory),
+`compiled_memory_path`, `disable_ingestors`, and
+`disabled_theory_algorithms`. It never writes `os.environ`, never mutates the
+compiler's module-level `COMPILED_MEMORY_PATH`, never clears
+`hub.data_ingestors`, and never pops entries from `hub.theory_algorithms`. This
+is required for concurrent runs: global mutation in one run would change the
+artifact context of another. If `disable_raw_ingestors=true`, Stage 1 simply
+skips registered ingestors and records their names in
+`disabled_ingestor_plugins`; the registry itself is untouched. A disabled
+theory algorithm is skipped by Stage 4 and reported in
+`disabled_theory_algorithms`.
 
 ### 4.7 S7: output assembly
 
@@ -859,6 +961,48 @@ maps them to exit codes:
 
 `redact_secrets()` replaces environment secret values (length at least 8) and
 known secret patterns with `[REDACTED]` before errors are serialized.
+
+### 4.9 ARIMA–GARCH indicator forecast engine
+
+`app/math_engine/arima_garch_pipeline.MacroQuantitativeEngine` is the
+standalone forecasting engine behind the indicating-room and economic-series
+endpoints. It is separate from the v5.7 macro-stress engine.
+
+The fit proceeds as follows:
+
+1. Sort and drop missing observations; at least 30 points are required.
+2. Select the differencing order \(d\) with the stationarity helper and run a
+   stepwise `pmdarima.auto_arima` search over \(p,q\in[0,3]\) (no seasonal
+   terms).
+3. Re-fit the selected order with `statsmodels` to obtain residuals. The first
+   `loglikelihood_burn` residuals are discarded, and non-finite residuals are
+   filtered out. Fewer than ten usable residuals raises `ValueError`.
+4. Run the Engle ARCH-LM test on the post-burn-in residuals.
+5. Fit a zero-mean GARCH(1,1) on residuals scaled by 100 for numerical
+   stability, then scale the conditional variance back by \(10^{-4}\).
+6. Compute the ARIMA reduced-form MA(\(\infty\)) weights
+   \(\psi_0,\ldots,\psi_{H-1}\) from
+   \[
+   \phi(L)(1-L)^d y_t=\theta(L)\varepsilon_t,
+   \qquad
+   \psi_0=1,\quad
+   \psi_j=\theta_j-\sum_{i=1}^{\min(j,p)}\phi_i\psi_{j-i}.
+   \]
+7. Combine the GARCH conditional variances
+   \(\sigma^2_{t+h}=E_t[\sigma^2_{t+h}]\) into the cumulative forecast
+   variance:
+   \[
+   V_h=\sum_{j=0}^{h-1}\psi_j^2\,\sigma^2_{t+h-j},
+   \qquad h=1,\ldots,H.
+   \]
+8. Report \(\mu_{t+h}\pm1.96\sqrt{V_h}\). The old code used the one-step
+   conditional volatility for every horizon, which understated multi-step
+   uncertainty and produced non-monotone bands.
+
+The forecast frequency is inferred from the observed date spacing (`D`,
+`W-SUN`, `ME`, `QE`, `YE`); annual World Bank series advance by years. The
+diagnostics report the selected \((p,d,q)\), AIC, BIC, ARCH p-value, GARCH
+persistence \(\alpha+\beta\), and the inferred frequency.
 
 ## 5. Macro-financial engine v5.7
 
@@ -898,9 +1042,9 @@ simulation and gatekeeper:
 | 3 | `IB_RATE` | Lending interest rate | % | `FR.INR.LEND` | direct |
 | 4 | `FX_RESERVES` | Foreign-exchange reserves | billion USD | `FI.RES.TOTL.CD` | divide by \(10^9\) |
 | 5 | `NPL_RATIO` | Non-performing loans | % of gross loans | `FB.AST.NPER.ZS` | direct |
-| 6 | `CREDIT_GROWTH` | Domestic credit to private sector | % | `FS.AST.PRVT.GD.ZS` | year-over-year percent change |
+| 6 | `CREDIT_GROWTH` | Domestic credit to private sector | % | `FS.AST.PRVT.GD.ZS` | `credit_growth` |
 | 7 | `CURRENT_ACCOUNT` | Current-account balance | billion USD | `BN.CAB.XOKA.CD` | divide by \(10^9\) |
-| 8 | `FINANCIAL_ACCOUNT` | Financial-account balance | billion USD | `BN.FIN.TOTL.CD` | divide by \(10^9\) |
+| 8 | `FINANCIAL_ACCOUNT` | Financial-account net inflows | billion USD | `BN.FIN.TOTL.CD` | `negate_divide_1e9` |
 
 Columns 9–35 add context: per-capita growth, the GDP deflator, expenditure
 shares, sector value added, population and labour indicators, health and
@@ -911,12 +1055,29 @@ their source codes.
 Transform rules:
 
 ```text
-direct      y_t = x_t
-divide_1e9  y_t = x_t / 1e9
-pct_change  y_t = 100 * (x_t / x_{t-1} - 1)
+direct            y_t = x_t
+divide_1e9        y_t = x_t / 1e9
+negate_divide_1e9 y_t = -x_t / 1e9
+pct_change        y_t = 100 * (x_t / x_{t-1} - 1)
+credit_growth     y_t = 100 * (C_t / C_{t-1} - 1),
+                  C_t = (credit/GDP)_t * nominal_GDP_t
 ```
 
 `pct_change` returns missing when the previous observation is missing or zero.
+`credit_growth` multiplies the credit/GDP ratio by current-USD nominal GDP
+(`NY.GDP.MKTP.CD`) before taking the growth rate; taking the percent change of
+the ratio itself would be a ratio-growth rate, not credit growth. It returns
+missing when either year's nominal GDP or ratio is missing and when the
+previous ratio or GDP is non-positive.
+
+`negate_divide_1e9` converts the World Bank financial-account series, which
+follows the outflow-negative balance-of-payments convention, into net inflows.
+The stock-flow identity in §5.7.5 is written as
+\(\Delta\text{Res}=\text{CA}+\text{FA}\), so the sign flip is required before
+the engine sees the panel. The adverse tail sign for both
+`CURRENT_ACCOUNT` and `FINANCIAL_ACCOUNT` is therefore \(-1\): a lower balance
+is adverse.
+
 The panel keeps missing cells as `null`; it does not interpolate at fetch time.
 
 **Cache behavior.** Each source indicator is cached as JSON under
@@ -925,10 +1086,15 @@ entry younger than `MACRO_STRESS_CACHE_TTL_HOURS = 168` is used without a
 network call. On a failed or stale live fetch, the stale cache is used and the
 status is recorded as `stale_cache:<ExceptionName>`. If neither live data nor a
 cache exists, the fetch fails. The panel has 36 columns but 35 unique source
-indicators: `PA.NUS.FCRF` supplies both `FX_DEPREC` and `EXCHANGE_RATE`. A fetch
-is accepted only if at least 30 source indicators succeed, so at most five may
-fail. A column with no observations at all is rejected with an explicit error
-rather than synthesized.
+indicators: `PA.NUS.FCRF` supplies both `FX_DEPREC` and `EXCHANGE_RATE`.
+
+The fetch is fail-closed at the column level: every one of the 36 columns must
+have at least one observed value. There is no source-count tolerance. A
+source-level count cannot express this contract because one source can feed more
+than one column, and the first nine series are consumed by name. If any column
+has no observations, the fetch raises an error naming every missing series code
+and, when available, the failed source indicators. A missing column is never
+dropped, interpolated, or replaced by a bundled fixture.
 
 **Missing-data policy.** In calibration, a column with at least three observed
 values is linearly interpolated inside the observed span and filled with its
@@ -975,24 +1141,33 @@ The factor variance share reported in the diagnostics is
 \frac{\sum_{i=1}^{r} S_i^2}{\sum_{i=1}^{\min(T,N)} S_i^2}.
 \]
 
-The factors are centered by construction, so the VAR below has no intercept.
+The factors have zero full-sample mean, but the first \(p\) observations are
+lost when the VAR is lagged, so the estimation-sample mean is not exactly zero.
+The VAR therefore includes an intercept and is not forced through the origin.
 
 #### 5.3.2 VAR(5), companion form, and stability shrink
 
-Fit a ridge-stabilized VAR with \(p=5\) lags:
+Fit a ridge-stabilized VAR with \(p=5\) lags and an explicit intercept:
 
 \[
-F_t = \sum_{\ell=1}^{p} A_\ell F_{t-\ell} + \varepsilon_t.
+F_t = c + \sum_{\ell=1}^{p} A_\ell F_{t-\ell} + \varepsilon_t.
 \]
 
-The code solves
+The ridge penalizes the slope blocks only. Center \(X\) and \(Y\) on their
+estimation-sample means, solve
 
 \[
-\hat{B} = (X^{\top}X + 0.10 I)^{-1} X^{\top}Y,
+\hat{B} = (X_c^{\top}X_c + 0.10 I)^{-1} X_c^{\top}Y_c,
 \]
 
-where \(X\) stacks \(F_{t-1},\ldots,F_{t-p}\) and \(Y\) stacks \(F_t\). The ridge
-is `0.10`, not the `1e-4` default of the helper. The companion matrix is
+where \(X\) stacks \(F_{t-1},\ldots,F_{t-p}\) and \(Y\) stacks \(F_t\), and
+recover the intercept exactly from the means:
+
+\[
+\hat{c} = \bar{Y} - \bar{X}\hat{B}.
+\]
+
+The ridge is `0.10`, not the `1e-4` default of the helper. The companion matrix is
 
 \[
 \mathcal{A} =
@@ -1008,7 +1183,15 @@ I & 0 & \cdots & 0\\
 
 If the spectral radius \(\rho(\mathcal{A}) \ge 0.97\), every lag block is
 multiplied by \(0.97/\rho(\mathcal{A})\) and the companion matrix is rebuilt.
-The artifact records `var_companion_spectral_radius` and
+Because the shrink changes the transition, the intercept is recomputed so the
+estimated unconditional mean is preserved:
+
+\[
+\hat{c} = \left(I_r-\sum_{\ell=1}^{p}\hat{A}_\ell\right)\bar{F},
+\]
+
+where \(\bar{F}\) is the mean of the estimation-sample factors. The artifact
+records `var_intercept`, `var_companion_spectral_radius` and
 `var_stability_shrink_applied`. The state dimension is \(rp = 25\).
 
 The residual covariance is
@@ -1149,7 +1332,10 @@ Q_m = Q\,\operatorname{diag}(\operatorname{sign}(R_{11}),\ldots,\operatorname{si
 The bank is fixed and audited, not selected. Layer 1.5 counts rotations whose
 first column has a non-negative dot product with the GDP loading and whose third
 column has a non-negative dot product with the FX loading. That count is
-reported as `haar_sign_accepted` out of 128.
+reported as `haar_sign_accepted` out of 128. Layer 5 uses particle \(n\)'s
+rotation \(Q_{s,m(n)}\) with \(m(n)=n\bmod M_Q\); the assignment is fixed
+before the branch loop and is shared by baseline, passive, and active. The
+simulation artifact reports `haar_index_assignment` and `haar_bank_shape`.
 
 #### 5.3.7 Shock transmission and policy matrices
 
@@ -1578,10 +1764,18 @@ For each branch and horizon \(h=0,\ldots,H-1\):
    \[
    s_{n,h}=\mathbf{1}\{U_{n,h}\ge P_{s_{n,h-1},0}\}.
    \]
-2. Propagate the companion state:
+2. Propagate the companion state with the VAR intercept and the shared Haar
+   rotation:
    \[
-   x_{n,h}=\mathcal{A}_{s_{n,h}}x_{n,h-1}+L_{s_{n,h}}z_{n,h}.
+   x_{n,h}=\mathcal{A}_{s_{n,h}}x_{n,h-1}
+   +\begin{bmatrix}\hat{c}\\0\end{bmatrix}
+   +L_{s_{n,h}}Q_{s_{n,h},m(n)}\,z_{n,h},
    \]
+   where \(Q_{s,m}\) is Haar draw \(m\) for regime \(s\) and
+   \(m(n)=n\bmod M_Q\). The same particle-to-rotation assignment \(m(n)\) is
+   used in every branch and in the endogenous Markov routine, so baseline,
+   passive, and active share the rotation draws. Only the first \(r\)
+   coordinates receive the intercept and innovation.
 3. Add the shock and policy effects to the first \(r\) coordinates:
    \[
    x_{n,h}^{1:r}\mathrel{+}=B_\varepsilon\,\text{shock}_{n,h}
@@ -1594,12 +1788,20 @@ For each branch and horizon \(h=0,\ldots,H-1\):
 
 The baseline branch sets \(u=0\) and keeps the interbank rate at its previous
 value. The passive branch also sets \(u=0\), but applies the interest-rate
-smoothing
+smoothing around the data-driven anchor \(\bar{\imath}\):
 
 \[
 i^{\text{passive}}_{n,h}=\operatorname{clamp}
-\left(i_{n,h-1}-0.35(i_{n,h-1}-4.5),\;1,\;25\right).
+\left(i_{n,h-1}-0.35(i_{n,h-1}-\bar{\imath}),\;1,\;25\right).
 \]
+
+`anchor_ib` and `anchor_fx` default to the observed panel means of `IB_RATE`
+and `FX_DEPREC`. A caller may override them explicitly; the artifact reports
+the values and `source` (`panel_mean` or `caller`) under `policy_anchors`. The
+SOFR proxy is not in the World Bank panel, so `sofr_rate` remains an explicit
+caller assumption with default \(5.0\). If the calibrated nowcast of
+`FX_RESERVES` is non-finite or non-positive, the simulation raises `ValueError`
+instead of substituting a fixed reserve level.
 
 #### 5.7.4 Active policy rule
 
@@ -1614,12 +1816,12 @@ in billion USD), and `omo`. The default archetype is `EMDE_IPF_CORRIDOR`. Let
 For the default corridor:
 
 \[
-\text{fx\_breach}=\operatorname{pos}(fx-2.3),
+\text{fx\_breach}=\operatorname{pos}(fx-\bar{fx}-0.8),
 \]
 
 \[
 \text{bills}=\operatorname{clamp}
-\left(1.0\,\operatorname{pos}(5-i)+2.0\,\text{fx\_breach},\;0,\;30\right),
+\left(1.0\,\operatorname{pos}(\text{sofr}-i)+2.0\,\text{fx\_breach},\;0,\;30\right),
 \]
 
 \[
@@ -1637,7 +1839,7 @@ For the default corridor:
 
 \[
 \text{omo}=\operatorname{clamp}
-\left(8\,\operatorname{pos}(i-4.2)
+\left(8\,\operatorname{pos}(i-\bar{\imath}+0.3)
 +10\,\operatorname{pos}(\text{shock}_2)
 +8\,\operatorname{pos}(\text{shock}_3),\;0,\;50\right).
 \]
@@ -1646,12 +1848,14 @@ The interbank rate update is
 
 \[
 i'=\operatorname{clamp}\left(
-i-0.35(i-4.5)+0.01\,\text{bills}-0.04\,\text{omo}
+i-0.35(i-\bar{\imath})+0.01\,\text{bills}-0.04\,\text{omo}
 -0.06|\text{delta\_res}|+0.01\,\text{drain},\;1,\;25
 \right),
 \]
 
-with \(\text{drain}=10\max(\text{shock}_3,-5)\).
+with \(\text{drain}=10\max(\text{shock}_3,-5)\). The anchors \(\bar{\imath}\)
+and \(\bar{fx}\) are the panel means described in §5.7.3; they are not fixed
+4.5/2.3 constants.
 
 The two alternative archetypes are:
 
@@ -1720,8 +1924,9 @@ fx\leftarrow fx+0.45\max(0,\text{Res}_{\min}-\text{Res}^{\text{unclipped}}_{t+1}
 \]
 
 The floor is `reserves_min = 10.0` billion USD by default. The initial reserve
-stock is the nowcast value, floored at `reserves_min`; if the nowcast is
-non-finite or non-positive, the code uses `88.5` billion USD.
+stock is the calibrated nowcast value. If the nowcast is non-finite or
+non-positive, the simulation raises `ValueError`; it does not substitute a
+fixed reserve level.
 
 ### 5.8 Layer 5.5: gate, weights, and reduction
 
@@ -2089,8 +2294,8 @@ The expected stress is
 and the 99% weighted quantile over \(k\) is the firm-level
 `predicted_stress_var99_next_q`. The output reports p05, p50, p95, and mean for
 both the expected and VaR99 distributions, and the shares above `0.80`. The
-`pi_stress_regime2` input is
-`nowcast.regime.stress_probability_last` from the macro artifact.
+`pi_stress_regime2` input is the artifact's terminal active-branch regime-1
+share, the same field forwarded to the household bridge.
 
 This firm layer is a deterministic satellite. It does not feed back into the
 macro branches or into the household bridge.
@@ -2110,8 +2315,16 @@ The hashed artifact contains:
 - `nowcast` (core series, state source, RBPF divergence flag, smoothed factor,
   regime report, RBPF diagnostics);
 - `adversarial_shock`, `branches`, `gatekeeper`, `tail_risk`, `wasserstein`,
-  `gfevd`, `gfevd_matrix`, `structural_satellites`, `micro_downscaling`;
+  `optimal_policy_u`, `pi_stress_regime2`, `gfevd`, `gfevd_matrix`,
+  `structural_satellites`, `micro_downscaling`;
 - `deterministic_briefing`, `audit`, and `artifact_sha256`.
+
+`optimal_policy_u` is the mean active-branch policy vector
+\((\text{bills},\text{delta\_res},\text{omo})\) over valid particles and
+horizons. `pi_stress_regime2` is the share of valid active-branch particles in
+regime 1 at the terminal horizon. Both are produced by the signed engine and
+are required by the pipeline micro adapter; the adapter raises
+`MacroEngineError` when either field is absent rather than substituting zeros.
 
 The artifact hash is computed over the artifact payload with the
 `artifact_sha256` field removed. The canonicalization is described as
@@ -2136,12 +2349,17 @@ These are explicit in the code and should be repeated in any review:
   endogenous Markov routine in `markov.py` is not called by
   `run_counterfactual_simulation`.
 - The firm table is synthetic unless a real Arrow IPC file is supplied.
-- `optimal_policy_u` is not published by the hashed artifact. The pipeline
-  adapter passes `[0,0,0]` and records that as an assumption; the macro engine
-  itself computes an internal `optimal_policy_u` as the mean active policy, but
-  that value is not part of the adapter payload.
-- `pi_stress_regime2` is the last filtered regime-1 probability from the
-  nowcast, not a separately estimated policy-stress variable.
+- `optimal_policy_u` and `pi_stress_regime2` are published by the artifact.
+  They are descriptive statistics of the simulated active branch, not
+  estimated structural policy parameters or an optimal-control solution. The
+  earlier adapter behaviour of substituting `[0,0,0]` and reading the nowcast
+  stress probability has been removed.
+- `anchor_ib` and `anchor_fx` default to panel means; the SOFR proxy is a fixed
+  caller assumption (`5.0` by default) because it is not in the World Bank
+  panel.
+- The VAR intercept is estimated and propagated, but the companion state is
+  still a reduced-form factor model. The intercept does not turn it into a
+  structural VAR.
 
 ## 6. Household micro engine
 
@@ -2224,11 +2442,12 @@ Because the same policy vector and stress probability apply to every good, the
 policy and regime terms shift all four log prices by the same amount. They
 change the overall price level but not relative prices.
 
-The pipeline adapter always passes `optimal_policy_u = [0,0,0]`, because the
-macro artifact does not publish the internal policy vector. In a normal
-pipeline run, the policy dampener is therefore zero. The non-zero policy
-example in Appendix A.6.1 exercises the household engine directly and is not
-what `dual` mode supplies.
+The pipeline adapter passes the artifact's published `optimal_policy_u` and
+`pi_stress_regime2` into the household engine. The policy vector is the mean
+active-branch policy over valid particles and horizons, so the dampener is
+non-zero whenever the active branch uses a policy tool. If either artifact
+field is absent, the adapter raises `MacroEngineError`; it does not substitute
+zeros.
 
 ### 6.3 QUAIDS share update
 
@@ -2280,21 +2499,34 @@ b(p)=\exp\left(\sum_g \beta_g\ln p_g\right).
 \]
 
 Let \(x\) be nominal monthly expenditure, \(D_h\) the equivalence scale, and
-\(w_0\) the observed base budget shares. The code computes the real
-expenditure term
+\(w_0\) the observed base budget shares. The observed base share already
+contains the QUAIDS expenditure terms evaluated at the base price vector and
+base equivalence scale \(D_{h,0}\). The code therefore computes the base and
+post-shock real expenditure terms
 
 \[
-\ln \tilde{x}=\ln\left(\frac{x}{D_h}\right)-\ln a(p_1).
+\ln \tilde{x}_0=\ln\left(\frac{x}{D_{h,0}}\right)-\ln a(p_0),
+\qquad
+\ln \tilde{x}_1=\ln\left(\frac{x}{D_h}\right)-\ln a(p_1),
 \]
 
-The post-shock share is a first-order QUAIDS update around the observed shares:
+and updates the observed shares by the difference of the expenditure terms:
 
 \[
 w_{1,g}=w_{0,g}
 +\sum_h \gamma_{gh}\ln\left(\frac{p_{1,h}}{p_{0,h}}\right)
-+\beta_g\ln\tilde{x}
-+\frac{\lambda_g}{b(p_1)}(\ln\tilde{x})^2.
++\beta_g\left(\ln\tilde{x}_1-\ln\tilde{x}_0\right)
++\lambda_g\left[
+\frac{(\ln\tilde{x}_1)^2}{b(p_1)}
+-\frac{(\ln\tilde{x}_0)^2}{b(p_0)}
+\right].
 \]
+
+The difference form is the local update around the observed share. Adding the
+full post-shock expenditure term to \(w_0\) would count the base expenditure
+effect twice and would still move the shares when \(p_1=p_0\). With
+\(p_1=p_0\) and \(D_h=D_{h,0}\), the update returns \(w_0\) exactly before the
+clip and renormalization.
 
 The result is clipped to \([0.005,0.985]\) and renormalized to sum to one. This
 is an update of the observed shares, not a full re-estimation of the demand
@@ -2490,58 +2722,68 @@ coefficients directly.
 ### 6.7 Carroll–Toche target buffer
 
 The Carroll–Toche target is a dimensionless ratio of market resources to
-permanent income, not a number of months. The code computes:
+permanent income, not a number of months. The code validates that
+\(R,\beta,\Gamma,\rho\) are finite and strictly positive and that the monthly
+unemployment probability satisfies \(\mho\in(0,1]\). It then computes:
 
 \[
 \thorn_R=R^{(1/\rho)-1}\beta^{1/\rho},
 \qquad
-\thorn_\Gamma=\frac{(R\beta)^{1/\rho}}{\Gamma},
+\thorn_\Gamma=\frac{(R\beta)^{1/\rho}}{\Gamma}.
 \]
 
-with \(R\) gross return, \(\beta\) discount factor, \(\rho\) CRRA, and \(\Gamma\)
-income growth. Both are capped below at \(0.995\) before use:
+There is no artificial \(0.995\) cap and no fixed-capacity household reading:
+the raw gaps enter the target. The return-impatience and growth-impatience
+gaps are
 
 \[
-\tilde{\thorn}_R=\min(0.995,\thorn_R),
+\kappa_u=1-\thorn_R,
 \qquad
-\tilde{\thorn}_\Gamma=\min(0.995,\thorn_\Gamma).
-\]
-
-The return-impatience and growth-impatience gaps are
-
-\[
-\kappa_u=1-\tilde{\thorn}_R,
-\qquad
-\vartheta=1-\tilde{\thorn}_\Gamma.
+\vartheta=1-\thorn_\Gamma.
 \]
 
 The income-growth log gap and prudence term are
 
 \[
-\gamma_{\ln}=\ln\left(\max\left(1.0001,\frac{1}{\tilde{\thorn}_\Gamma}\right)\right),
+\gamma_{\ln}=\ln\left(\frac{1}{\thorn_\Gamma}\right),
 \qquad
 \omega=\frac{1}{2}(\rho-1).
 \]
 
-With unemployment probability \(\mho\),
+With monthly unemployment probability \(\mho\),
 
 \[
 \text{den}=\vartheta\left[
 1+\frac{\gamma_{\ln}}{\mho}
 \left(1-\frac{\gamma_{\ln}}{\mho}\omega\right)
-\right],
+\right].
 \]
 
-floored at \(0.02\). The target ratio is
+The denominator is not floored. The target exists only when both impatience
+conditions hold and the denominator is finite and strictly positive:
 
 \[
-m_{\text{target}}=1+\frac{1}{\text{den}}.
+\text{target\_defined}=
+(\thorn_R<1)\land(\thorn_\Gamma<1)\land
+(\text{den}\text{ finite})\land(\text{den}>10^{-12}),
 \]
 
-The block also reports `ric_satisfied = thorn_R < 1` and
-`gic_satisfied = thorn_Gamma < 1`. The default parameters are \(R=1.01\),
-\(\beta=0.985\), \(\Gamma=1.005\), \(\rho=2.5\), and unemployment probability
-\(0.03+0.04\pi_s\).
+\[
+m_{\text{target}}=
+\begin{cases}
+1+\dfrac{1}{\text{den}}, & \text{target\_defined},\\[4pt]
++\infty, & \text{otherwise}.
+\end{cases}
+\]
+
+The block reports `denominator`, `target_defined`, `ric_satisfied`,
+`gic_satisfied`, and `unemployment_probability_monthly`. An undefined target is
+surfaced as such; the household bridge records it as unavailable instead of
+substituting an arbitrary cap. The default parameters are \(R=1.01\),
+\(\beta=0.985\), \(\Gamma=1.005\), \(\rho=2.5\), and monthly unemployment
+probability \(0.03+0.04\pi_s\). The default calibration produces a finite
+reference target of approximately 127.35 in dimensionless ratio units; it is a
+reference calibration, not a production estimate.
 
 ### 6.8 Endogenous grid method
 
@@ -2641,8 +2883,30 @@ A household is liquid-constrained when
 \[
 \text{buffer months}<3.0
 \quad\text{or}\quad
-\text{MDSR}>0.30.
+\text{MDSR}>0.30
+\quad\text{or}\quad
+\text{negative equity}.
 \]
+
+When `debt_balance` is supplied, the block also computes
+
+\[
+\text{net worth}=b_{\text{liquid}}+a_{\text{illiquid}}-\text{debt balance},
+\]
+
+\[
+\text{debt-to-assets}=
+\frac{\text{debt balance}}
+{\max(10^{-6},b_{\text{liquid}}+a_{\text{illiquid}})},
+\]
+
+and sets `negative_equity = net worth < 0`. Negative equity forces the
+constrained classification even when the liquid-buffer months are high. The
+single-household bridge passes the parsed `debt_balance_million_vnd`; the
+population evaluation reads the optional `debt_balance` Arrow column and
+reports weighted `negative_equity_share`, net worth, and debt-to-assets
+aggregates. When no debt balance is available, the debt fields are omitted
+rather than set to zero.
 
 The three regimes are:
 
@@ -2826,13 +3090,14 @@ schedule. It does not change the principal or the remaining maturity.
 
 #### 6.11.4 Savings return
 
-The channel requires liquid assets, the stressed interbank rate, the baseline
-interbank rate, and CPI. It computes the real rate before and after:
+The channel requires liquid assets, the baseline interbank rate, the baseline
+CPI, and the stress-branch mean interbank rate and mean CPI from the macro
+artifact. It computes the real rate before and after:
 
 \[
-r^{\text{real}}_0=r_0-\text{CPI},
+r^{\text{real}}_0=r_0-\text{CPI}_0,
 \qquad
-r^{\text{real}}_{\text{stress}}=r_{\text{stress}}-\text{CPI},
+r^{\text{real}}_{\text{stress}}=r_{\text{stress}}-\text{CPI}_{\text{stress}},
 \]
 
 \[
@@ -2841,9 +3106,13 @@ r^{\text{real}}_{\text{stress}}=r_{\text{stress}}-\text{CPI},
 \frac{r^{\text{real}}_{\text{stress}}-r^{\text{real}}_0}{100\times12}.
 \]
 
-Direction is `positive` above the 0.0005 million VND band, `negative` below the
-negative band, and `none` otherwise. The mechanism assumes liquid assets earn a
-rate close to the interbank rate. The calculation is a monthly interest-income
+The stress real rate uses the active branch's own CPI and interbank means
+(`cpi_yoy_mean_pct`, `interbank_mean_pct`), not the baseline CPI applied to
+both branches. If either stress mean is missing, the channel is
+`not_estimated`; it does not fall back to baseline values. Direction is
+`positive` above the 0.0005 million VND band, `negative` below the negative
+band, and `none` otherwise. The mechanism assumes liquid assets earn a rate
+close to the interbank rate. The calculation is a monthly interest-income
 change, not a compounded return.
 
 #### 6.11.5 Exchange-rate exposure
@@ -3125,6 +3394,15 @@ For sensitive household data, use local Ollama and leave `COHERE_API_KEY` and
 the BYOK key empty. The pipeline does not enforce this choice; it is an
 operational decision.
 
+Embedding vectors from different providers/models are stored in different
+ChromaDB collections (`<base>__<sha256(provider:model)[:10]>`). Switching the
+embedding model therefore starts a new collection; it does not compare or mix
+the old vectors with the new space.
+
+The structured-output LLM cache key includes the provider and the active model
+name (`LOCAL_MODEL_NAME` for `local_ollama`, `CLOUD_MODEL_NAME` otherwise), so
+changing model weights cannot silently reuse answers generated by another model.
+
 ### 8.5 Secrets
 
 `redact_secrets()` removes:
@@ -3141,28 +3419,54 @@ are serialized. It is not a general-purpose data-loss-prevention system. A
 secret that does not match one of these patterns and is not present in the
 environment can still appear in a log.
 
-The HTTP API never accepts an API key in the request body. BYOK is supplied to
-the server process through environment variables, the gitignored `.env` file,
-or the CLI's `--byok-stdin` flag, which reads one line from standard input and
-does not echo it. API keys must not enter the cache, logs, or database.
+The pipeline HTTP API never accepts an API key in the request body. BYOK is
+supplied to the server process through environment variables, the gitignored
+`.env` file, or the CLI's `--byok-stdin` flag, which reads one line from
+standard input and does not echo it. API keys must not enter the cache, logs,
+or database.
+
+The admin portal is the one exception: `POST /api/v1/admin/unified-api` accepts
+a distributor key in its JSON body so an operator can configure the
+OpenAI-compatible endpoint from the UI. The route requires a valid
+`X-Admin-Passcode`; the key is written atomically with mode `0600` to
+`config/unified_api_config.json`, is never returned in plaintext (reads return
+`masked_key`), and is not logged. An empty submitted key preserves the stored
+key instead of erasing it.
 
 ### 8.6 Sandbox and attestation
 
 The sandbox runs a Python script in a child process with:
 
+- a static AST guard (`app/sandbox/static_guard.py`) that rejects every import
+  outside a pure-standard-library allowlist, calls to `open`, `exec`, `eval`,
+  `compile`, `input`, `getattr` and related builtins, and dunder attribute or
+  name access. The same guard runs when the LLM payload is validated, so
+  rejected code never reaches execution;
 - a dedicated directory under `/tmp/sandbox/{task_id}/{hypothesis_id}/`;
 - a minimal environment containing only `PATH` and `PYTHONIOENCODING`;
 - an 8.0-second timeout;
+- POSIX resource limits applied in `preexec_fn` before `exec`: 512 MiB address
+  space (`RLIMIT_AS`), 9 s CPU soft limit (`RLIMIT_CPU`), 64 open files
+  (`RLIMIT_NOFILE`) and a 1 MiB output file (`RLIMIT_FSIZE`);
+- a new session (`start_new_session=True`); on timeout the whole process group
+  is killed;
 - no inherited API keys or database credentials.
 
-The child process is a normal operating-system process. It is not a container,
-virtual machine, seccomp jail, or network namespace. Code running in the
-sandbox can read files accessible to the same user and can make network calls
-unless the host restricts them. Treat the sandbox as a timeout and environment
-isolation measure, not a security boundary against malicious code.
+The allowlist contains `cmath`, `collections`, `dataclasses`, `decimal`, `enum`,
+`fractions`, `functools`, `itertools`, `json`, `math`, `numbers`, `operator`,
+`random`, `statistics`, and `typing`. Generated simulations that need another
+module are rejected rather than executed.
 
-A result is attested only when the exit code is zero and every declared metric
-lies inside its bound. The receipt is
+The child process is a normal operating-system process. It is not a container,
+virtual machine, seccomp jail, or network namespace. The static guard and
+resource limits raise the cost of abuse but do not replace host-level
+restrictions. Treat the sandbox as a defence-in-depth measure, not a security
+boundary against malicious code.
+
+A result is attested only when the exit code is zero, the last stdout line is a
+JSON object with `"passed": true` and `"all_bounds_satisfied": true`, every
+computed metric is finite, and every declared metric lies inside its bound. The
+receipt is
 
 \[
 \text{receipt}=\operatorname{HMAC\text{-}SHA256}
@@ -3179,7 +3483,44 @@ The HMAC secret is `SOVEREIGN_SANDBOX_SECRET`. The code has a development
 fallback string. A production deployment must set a strong secret; otherwise
 anyone with the source can forge receipts.
 
-### 8.7 Governance recommendations
+### 8.7 Admin portal authentication
+
+Every `/api/v1/admin/*` route except `GET /admin/site-config` requires an
+`X-Admin-Passcode` header equal to `ADMIN_PASSCODE`. This includes reads that
+reveal infrastructure state (`system-stats`, `unified-api`, `error-logs`),
+writes (`site-config`, `articles`, `unified-api`), diagnostics (`test-api`,
+`unified-api/test`) and actions (`trigger-scraper`). `GET /admin/site-config`
+stays public because every page reads the display configuration at boot.
+
+`POST /api/v1/admin/verify` is the login probe. It has no side effects and
+returns `401` for a missing or wrong passcode. The comparison uses
+`hmac.compare_digest`. If `ADMIN_PASSCODE` is empty, every admin request is
+rejected: there is no built-in default password. Set a strong value in `.env`.
+
+The React admin view verifies the passcode through this endpoint, stores it in
+`sessionStorage` for the tab, and sends it on every admin request. A `401`
+clears the stored passcode. The Jinja admin template no longer pre-fills or
+displays a passcode.
+
+`POST /admin/unified-api` and `POST /admin/unified-api/test` validate the base
+URL against SSRF: only `http`/`https` URLs whose hostname resolves exclusively
+to globally routable addresses are accepted. Loopback, private, link-local,
+metadata and reserved targets are rejected before any outbound request.
+
+`GET /admin/system-stats` computes `articles_count`, `workflow_runs_count`, and
+`cache_audits_count` with SQL `COUNT`; it does not materialize every row.
+`GET /admin/error-logs` returns the 20 most recent `CachePurgeAuditRow` entries
+ordered by `requested_at` with the real model fields: `audit_id`, `run_id`,
+`dry_run`, `entries_verified`, `entries_removed`, `outcome`, `requested_at`,
+`completed_at`, and `error_redacted`.
+
+The distributor configuration is applied only when `enabled=true` and an API
+key is present. Disabling it restores the provider and cloud-key values
+captured from the environment at process start and removes the
+`OSINT_BYOK_*` variables. A malformed config or an enabled config without a key
+raises at startup instead of silently falling back.
+
+### 8.8 Governance recommendations
 
 For a deployment that handles real household data:
 
@@ -3208,7 +3549,8 @@ For a deployment that handles real household data:
 | `config/classifier_calibration.json` | Effective classifier threshold, mixed margin, and calibration metrics |
 | `config/micro_household.json` | QUAIDS, LES, equivalence scales, price transmission, BPP, Carroll–Toche, EGM, HANK, FGT/VEP parameters |
 | `config/micro_channels.json` | Channel list, formula handlers, direction dead bands |
-| `.env` / environment | LLM provider, embedding provider, API keys, cache paths, macro defaults, UCB1 exploration constant |
+| `config/unified_api_config.json` | Owner-only admin-managed OpenAI-compatible distributor; disabled and keyless in the repository |
+| `.env` / environment | Admin passcode, LLM provider, embedding provider, API keys, cache paths, macro defaults, UCB1 exploration constant |
 | `app/core/config.py` | Environment schema and defaults |
 
 The classifier reads the threshold and margin from
@@ -3237,8 +3579,8 @@ back to invented defaults for required model coefficients.
 | | `dry_run_default` | false | Default dry-run behavior |
 | | `store_embedding_vectors` | true | Store vectors in the cache |
 | | `max_content_chars` | 20000 | Cache content cap |
-| `revalidation` | `grounding_similarity_threshold` | 0.34 | Declared but not used by grounding |
-| | `consistency_similarity_threshold` | 0.28 | Embedding cosine threshold |
+| `revalidation` | `grounding_similarity_threshold` | 0.62 | Active claim/cited-entry cosine threshold |
+| | `consistency_similarity_threshold` | 0.62 | Embedding cosine threshold |
 | | `lexical_overlap_threshold` | 0.18 | Jaccard fallback threshold |
 | | `min_claim_support_ratio` | 0.8 | Fraction of items that must pass |
 | | `require_external_support` | true | Require at least one external citation |
@@ -3358,6 +3700,7 @@ warning and skips that channel; it does not crash the run.
 | Setting | Default | Meaning |
 |---|---:|---|
 | `DATABASE_URL` | `sqlite+aiosqlite:///./osint_macro.db` | SQLite database |
+| `ADMIN_PASSCODE` | empty (fail closed) | `X-Admin-Passcode` value for every sensitive admin route |
 | `LLM_PROVIDER` | `local_ollama` | Generation provider |
 | `LOCAL_OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama endpoint |
 | `LOCAL_MODEL_NAME` | `llama3.2:3b` | Local generation model |
@@ -3489,7 +3832,9 @@ already set in the process environment.
 ### 10.3 CLI
 
 The CLI entry point is `run_full_workflow.py` or
-`python -m app.pipeline_v2.cli`:
+`python -m app.pipeline_v2.cli`. Both `--mode macro` and `--mode=macro` are
+recognized and routed to pipeline v2; the legacy workflow parser is used only
+when no v2 flag is present.
 
 ```bash
 # Safe smoke test: no database write, no artifact, no S6.
@@ -3571,12 +3916,60 @@ Request fields:
 The endpoint never accepts an API key in the body. HTTP status mapping:
 exit code 2 → 400, 3 → 502, 4 → 500, 5 → 422, 6 → 409, 1 → 500.
 
+`/run` is synchronous and kept for compatibility. Long runs should use the
+non-blocking job surface:
+
+| Method | Path | Behavior |
+|---|---|---|
+| `POST` | `/api/v1/pipeline-v2/jobs` | Validates the same request body, returns `202` with `job_id`, `status="queued"`, `created_at`, and `poll_url`; the pipeline runs in an `asyncio` task |
+| `GET` | `/api/v1/pipeline-v2/jobs` | Lists the most recent jobs, newest first; `limit` is 1–100 and defaults to 20 |
+| `GET` | `/api/v1/pipeline-v2/jobs/{job_id}` | Returns the full job snapshot including `output` and `error`; `404` for an unknown id |
+| `DELETE` | `/api/v1/pipeline-v2/jobs/{job_id}` | Cancels a queued or running job and marks it `cancelled`; a terminal job is returned unchanged; `404` for an unknown id |
+
+Job status is one of `queued`, `running`, `completed`, `failed`, or
+`cancelled`. A completed job has `exit_code=0` and the full `PipelineOutput` in
+`output`. A failed job has a non-zero `exit_code` and a serialized error
+contract in `error`. One job runs at a time per event loop. Jobs live in process
+memory, are capped at 200 retained entries, and are lost on restart; there is no
+durable queue or cross-process coordination. `POST /jobs` does not wait for the
+pipeline, so the HTTP response time does not depend on the run duration.
+
+**Frontend contract.** `frontend/src/types/index.ts` is the client-side mirror
+of the Pydantic wire contracts. It is kept in lockstep with
+`app/pipeline_v2/contracts.py`, `PipelineRunRequest`, and
+`app/schemas/macro_schema.py`; `tests/test_frontend_contract.py` fails when a
+backend field is missing from the TypeScript interface. The React client has no
+synthetic article, indicator, pipeline, or site-config fallback: a failed
+request surfaces the backend error to the view. Site-config writes are applied
+locally only after the backend confirms the committed config, and a failed
+initial read is shown in the application banner instead of silently displaying
+default copy.
+
+SPA routes are served at `/`, `/reading-room`, `/articles`,
+`/indicating-room`, `/tool`, `/analysis-room`, `/co-scientist-lab`,
+`/pipeline-v2`, and `/admin`; navigation uses `history.pushState`, so deep links
+and browser back/forward resolve to the same tab as the server-rendered route.
+The reading-room template renders the real `micro_impacts` objects
+(`category`, `expected_change_pct`, `layman_explanation`),
+`recommended_actions`, and `confidence_score` from
+`POST /api/v1/reading-room/breakdown`, escapes every API value before inserting
+it into HTML, and lists articles from `GET /api/v1/reading-room/articles`.
+Semantic search renders the returned `document`/`metadata` hits and the
+explicit `message_vi` error state; it does not hard-code a similarity threshold
+or substitute placeholder results.
+
 ### 10.5 Tests and stress runs
 
 ```bash
 .venv/bin/python tests/test_pipeline_v2.py
 .venv/bin/python tests/test_micro_household_subsystem.py
 .venv/bin/python tests/test_macro_stress_v57.py
+.venv/bin/python tests/test_security_fixes.py
+.venv/bin/python tests/test_backend_api_fixes.py
+.venv/bin/python tests/test_frontend_contract.py
+.venv/bin/python tests/test_phase4_math_fixes.py
+.venv/bin/python tests/test_phase5_ai_fixes.py
+cd frontend && npm run build && npx tsc --noEmit
 ```
 
 The macro test uses live World Bank data only when `--live` is passed. The
@@ -3829,7 +4222,8 @@ core calendar.
 | Lexicon saturation | 5 |
 | Cache content cap | 20,000 chars |
 | Article body cap | 6,000 chars |
-| Consistency cosine threshold | 0.28 |
+| Consistency cosine threshold | 0.62 |
+| Grounding cosine threshold | 0.62 |
 | Lexical Jaccard threshold | 0.18 |
 | Minimum support ratio | 0.8 |
 | S6 timeout | 2,700 s |
@@ -3841,9 +4235,10 @@ core calendar.
 | Formula | Section | Implementation |
 |---|---|---|
 | Panel transforms | 5.2 | `app/services/macro_stress.py` |
+| ARIMA psi weights and cumulative forecast variance | 4.9 | `arima_garch_pipeline.MacroQuantitativeEngine` |
 | Linear interpolation and median imputation | 5.3.1 | `calibration._impute_and_standardize` |
 | PCA via SVD | 5.3.1 | `calibration.calibrate_panel` |
-| Ridge VAR(5) and companion form | 5.3.2 | `calibration._fit_var`, `_companion` |
+| Ridge VAR(5), intercept, and companion form | 5.3.2 | `calibration._fit_var`, `_companion` |
 | Spectral-radius shrink | 5.3.2 | `calibration.calibrate_panel` |
 | Two-regime covariance EM | 5.3.3 | `calibration._regime_covariances` |
 | GPD CDF and quantile | 5.3.4 | `calibration.GpdMarginal` |
@@ -3997,35 +4392,37 @@ b(p_1)=0.999142,
 The share update gives
 
 \[
-w_1=(0.246792,\;0.118440,\;0.159775,\;0.474992).
+w_1=(0.446368,\;0.248429,\;0.119876,\;0.185327).
 \]
 
-The large shift toward discretionary/services is a property of the illustrative
-coefficients and the local update, not an empirical forecast.
+The shift is small because the price and expenditure differences are small;
+the earlier large shift came from adding the full post-shock expenditure term
+to the observed shares. The remaining movement is driven by the price
+relatives and the difference in the expenditure terms.
 
 **Step 4: index numbers.**
 
 \[
-P_T=0.982893,\quad
+P_T=0.983348,\quad
 P_L=0.983456,\quad
-P_P=0.982314,\quad
-P_F=0.982884.
+P_P=0.983241,\quad
+P_F=0.983349.
 \]
 
 \[
 E_{\text{sub}}=7.844644,
 \qquad
-CV=18(0.982893-1)=-0.307925,
+CV=18(0.983348-1)=-0.299732,
 \]
 
 \[
-x^{\text{real}}=\frac{18}{2.098917(0.982893)}=8.725112.
+x^{\text{real}}=\frac{18}{2.098917(0.983348)}=8.721074.
 \]
 
 **Step 5: income and balance sheet.**
 
 \[
-y^{\text{real}}=20.225141,
+y^{\text{real}}=20.212505,
 \qquad
 \text{buffer months}=1.912133,
 \]
@@ -4047,18 +4444,21 @@ The Merton share is zero because the liquid buffer is below three months.
 **Step 6: vulnerability.**
 
 \[
-VEP=9.31\times10^{-10},
+VEP=9.48\times10^{-10},
 \qquad
 FGT_0=FGT_1=FGT_2=0.
 \]
 
 The household is far above the 3.50 million VND poverty line in this scenario.
 
-**Step 7: Carroll–Toche.** The returned target ratio is `51.0`. In this
-parameterization the denominator hits its `0.02` floor, so
-\(m_{\text{target}}=1+1/0.02=51\). The number is dimensionless, not 51 months.
-This is a useful reminder to check the denominator when the target ratio looks
-implausibly large.
+**Step 7: Carroll–Toche.** The returned target ratio is approximately
+`123.69`. This example has \(\pi_s=0.20\), so the monthly unemployment
+probability is \(0.03+0.04(0.20)=0.038\). The denominator is not floored; it is
+about `0.008151`, so \(m_{\text{target}}=1+1/0.008151\). The number is
+dimensionless, not 124 months. With the reference calibration and
+\(\pi_s=0.50\), the same formula gives approximately `127.35`. When the
+return- or growth-impatience condition fails, the target is reported as `inf`
+with `target_defined = false` instead of being capped.
 
 #### A.6.2 Weighted VaR and ES
 

@@ -202,23 +202,22 @@ def _micro_payload(artifact: MacroStressArtifact) -> tuple[Dict[str, Any], List[
     payload: Dict[str, Any] = {
         "F_medoids_terminal": factors,
         "cluster_weights_q": weights,
-        "optimal_policy_u": [0.0, 0.0, 0.0],
-        "pi_stress_regime2": 0.0,
     }
-    # The signed artifact does not expose the optimal policy vector.  A zero
-    # vector is an explicit assumption, never a fabricated policy estimate.
-    warnings.append(
-        "Artifact v5.7 không công bố optimal_policy_u; dùng vector 0 và ghi rõ "
-        "giả định trong MicroResult."
-    )
-    regime = (artifact.nowcast or {}).get("regime") or {}
-    stress = regime.get("stress_probability_last")
-    if stress is not None:
-        payload["pi_stress_regime2"] = float(stress)
-    else:
-        warnings.append(
-            "Artifact v5.7 thiếu nowcast.regime.stress_probability_last; dùng 0."
+    if artifact.optimal_policy_u is None:
+        raise MacroEngineError(
+            "Artifact v5.7 thiếu optimal_policy_u; không thể chạy micro."
         )
+    policy = [float(value) for value in artifact.optimal_policy_u]
+    if len(policy) != 3:
+        raise MacroEngineError(
+            "Artifact v5.7 có optimal_policy_u không đúng 3 phần tử."
+        )
+    payload["optimal_policy_u"] = policy
+    if artifact.pi_stress_regime2 is None:
+        raise MacroEngineError(
+            "Artifact v5.7 thiếu pi_stress_regime2; không thể chạy micro."
+        )
+    payload["pi_stress_regime2"] = float(artifact.pi_stress_regime2)
     payload["macro_snapshot"] = {
         "core_series": (artifact.nowcast or {}).get("core_series") or {},
         "active": (

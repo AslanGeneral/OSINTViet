@@ -320,25 +320,22 @@ class PipelineOrchestrator:
 
                 load_plugins()
                 # The v5.7 theory plugin is already registered by load_plugins.
+                # Run-scoped paths are passed explicitly; mutating os.environ or
+                # the compiler's module globals here would leak between
+                # concurrent pipeline runs.
+                theory_context: Dict[str, Any] = {}
                 if macro is not None:
                     macro_path = macro.model_dump(mode="json").get(
                         "artifact_path", ""
                     )
                     if macro_path:
-                        os.environ["MACRO_STRESS_ARTIFACT_PATH"] = str(
-                            macro_path
-                        )
+                        theory_context["artifact_path"] = str(macro_path)
                 invocation_dir = run_dir / "macro_stress_invocations"
                 if write_artifacts:
                     invocation_dir.mkdir(parents=True, exist_ok=True)
-                    os.environ["MACRO_STRESS_INVOCATION_DIR"] = str(
-                        invocation_dir
-                    )
-
-                import app.memory.negative_memory_compiler as negative_memory
+                    theory_context["invocation_dir"] = str(invocation_dir)
 
                 compiled_path = run_dir / "verifier_compiled_memory.json"
-                negative_memory.COMPILED_MEMORY_PATH = str(compiled_path)
 
                 raw_sources: List[Dict[str, Any]] = [
                     {
@@ -392,22 +389,28 @@ class PipelineOrchestrator:
                 )
 
                 blackboard = SharedBlackboard(task_id=run_id)
-                pipeline = UniversalCoScientistPipeline(bundle.router, blackboard)
-                original_ingestors = dict(hub.data_ingestors)
-                if self.config.orchestrator.disable_raw_ingestors:
-                    hub.data_ingestors.clear()
-                try:
-                    output = await asyncio.wait_for(
-                        pipeline.run(
-                            effective_query,
-                            self.config.orchestrator.domain_tag,
-                            raw_sources,
-                            parameter_bounds=[],
-                        ),
-                        timeout=float(self.config.orchestrator.timeout_seconds),
-                    )
-                finally:
-                    hub.data_ingestors.update(original_ingestors)
+                disable_ingestors = (
+                    self.config.orchestrator.disable_raw_ingestors
+                )
+                disabled_ingestors = (
+                    sorted(hub.data_ingestors) if disable_ingestors else []
+                )
+                pipeline = UniversalCoScientistPipeline(
+                    bundle.router,
+                    blackboard,
+                    theory_context=theory_context,
+                    compiled_memory_path=str(compiled_path),
+                    disable_ingestors=disable_ingestors,
+                )
+                output = await asyncio.wait_for(
+                    pipeline.run(
+                        effective_query,
+                        self.config.orchestrator.domain_tag,
+                        raw_sources,
+                        parameter_bounds=[],
+                    ),
+                    timeout=float(self.config.orchestrator.timeout_seconds),
+                )
 
                 payload = output.model_dump(mode="json")
                 _write_json(
@@ -433,9 +436,7 @@ class PipelineOrchestrator:
                         output.newly_compiled_negative_rules
                     ),
                     "theory_algorithms": sorted(hub.theory_algorithms.keys()),
-                    "disabled_ingestor_plugins": sorted(original_ingestors)
-                    if self.config.orchestrator.disable_raw_ingestors
-                    else [],
+                    "disabled_ingestor_plugins": disabled_ingestors,
                     "router": type(bundle.router).__name__,
                     "model": getattr(bundle.router, "last_model", self.model),
                     "artifact_path": str(run_dir / "orchestration_output.json")

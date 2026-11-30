@@ -10,7 +10,9 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite+aiosqlite:///./osint_macro.db"
     
     # Security / Admin
-    ADMIN_PASSCODE: str = "vro_change_this_secret_passcode_123"
+    # No built-in default: when empty, every admin request is rejected (fail
+    # closed).  Set a strong value through .env or the process environment.
+    ADMIN_PASSCODE: str = ""
     
     # LLM Router Config
     LLM_PROVIDER: Literal["local_ollama", "openai_compatible"] = "local_ollama"

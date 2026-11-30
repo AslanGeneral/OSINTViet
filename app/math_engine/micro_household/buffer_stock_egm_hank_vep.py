@@ -7,7 +7,7 @@ and MPC values are constructor parameters loaded from
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 from scipy.special import ndtr
@@ -54,42 +54,69 @@ class BufferStockEGMAndVulnerabilityEngine:
         permanent income).  It is not a number of months; convert explicitly
         with household income/expenditure if a month-denominated buffer is
         required.
+
+        ``mho_unemp_prob`` is the monthly unemployment probability, matching
+        the monthly calibration of ``R_gross``, ``beta_disc`` and
+        ``Gamma_growth``.  The denominator is not floored: when the return or
+        growth impatience condition fails, the target does not exist and the
+        returned ratio is ``inf`` with ``target_defined`` false.  Callers must
+        surface that state instead of substituting an arbitrary cap.
         """
         rho = np.asarray(rho, dtype=np.float64)
         R_gross = np.asarray(R_gross, dtype=np.float64)
         beta_disc = np.asarray(beta_disc, dtype=np.float64)
         Gamma_growth = np.asarray(Gamma_growth, dtype=np.float64)
         mho = np.asarray(mho_unemp_prob, dtype=np.float64)
+        if np.any(~np.isfinite(rho)) or np.any(rho <= 0.0):
+            raise ValueError("rho must be finite and strictly positive")
+        if np.any(~np.isfinite(R_gross)) or np.any(R_gross <= 0.0):
+            raise ValueError("R_gross must be finite and strictly positive")
+        if np.any(~np.isfinite(beta_disc)) or np.any(beta_disc <= 0.0):
+            raise ValueError("beta_disc must be finite and strictly positive")
+        if np.any(~np.isfinite(Gamma_growth)) or np.any(Gamma_growth <= 0.0):
+            raise ValueError("Gamma_growth must be finite and strictly positive")
+        if np.any(~np.isfinite(mho)) or np.any(mho <= 0.0) or np.any(mho > 1.0):
+            raise ValueError(
+                "monthly unemployment probability must be in (0, 1]"
+            )
 
         thorn_R = (R_gross ** ((1.0 / rho) - 1.0)) * (
             beta_disc ** (1.0 / rho)
         )
-        thorn_Gamma = ((R_gross * beta_disc) ** (1.0 / rho)) / np.maximum(
-            1e-6, Gamma_growth
-        )
-        thorn_R_safe = np.minimum(0.995, thorn_R)
-        thorn_Gamma_safe = np.minimum(0.995, thorn_Gamma)
+        thorn_Gamma = ((R_gross * beta_disc) ** (1.0 / rho)) / Gamma_growth
 
-        kappa_u = 1.0 - thorn_R_safe
-        vartheta = 1.0 - thorn_Gamma_safe
-        gamma_log = np.log(np.maximum(1.0001, 1.0 / thorn_Gamma_safe))
+        ric_satisfied = thorn_R < 1.0
+        gic_satisfied = thorn_Gamma < 1.0
+        kappa_u = 1.0 - thorn_R
+        vartheta = 1.0 - thorn_Gamma
+        gamma_log = np.log(1.0 / thorn_Gamma)
         omega_prudence = 0.5 * (rho - 1.0)
 
         denominator = vartheta * (
             1.0
-            + (gamma_log / np.maximum(1e-6, mho))
-            * (1.0 - (gamma_log / np.maximum(1e-6, mho)) * omega_prudence)
+            + (gamma_log / mho)
+            * (1.0 - (gamma_log / mho) * omega_prudence)
         )
-        denominator = np.maximum(0.02, denominator)
-        m_target_ratio = 1.0 + (1.0 / denominator)
+        target_defined = (
+            ric_satisfied
+            & gic_satisfied
+            & np.isfinite(denominator)
+            & (denominator > 1e-12)
+        )
+        m_target_ratio = np.where(
+            target_defined, 1.0 + 1.0 / np.where(target_defined, denominator, 1.0), np.inf
+        )
 
         return {
             "thorn_R": thorn_R,
             "thorn_Gamma": thorn_Gamma,
-            "ric_satisfied": thorn_R < 1.0,
-            "gic_satisfied": thorn_Gamma < 1.0,
+            "ric_satisfied": ric_satisfied,
+            "gic_satisfied": gic_satisfied,
             "kappa_u_pf_mpc": kappa_u,
+            "denominator": denominator,
+            "target_defined": target_defined,
             "m_target_ratio": m_target_ratio,
+            "unemployment_probability_monthly": mho,
         }
 
     def solve_egm_policy_function(
@@ -160,8 +187,14 @@ class BufferStockEGMAndVulnerabilityEngine:
         rho: np.ndarray,
         equity_risk_premium: np.ndarray,
         return_variance: np.ndarray,
+        debt_balance: Optional[np.ndarray] = None,
     ) -> Dict[str, np.ndarray]:
-        """Kaplan-Moll-Violante two-asset HANK and Merton share (M23-M24)."""
+        """Kaplan-Moll-Violante two-asset HANK and Merton share (M23-M24).
+
+        When ``debt_balance`` is supplied, the classification also uses net
+        worth and leverage.  A household with negative net worth is treated as
+        liquidity constrained even if its liquid-buffer months are high.
+        """
         b_liq_exp = np.asarray(b_liquid, dtype=np.float64)
         if b_liq_exp.ndim == 1:
             b_liq_exp = b_liq_exp[:, None]
@@ -183,9 +216,26 @@ class BufferStockEGMAndVulnerabilityEngine:
         supernumerary_inc = np.maximum(1e-6, x_nom - e_sub)
         mdsr = debt / supernumerary_inc
 
+        if debt_balance is not None:
+            debt_bal = np.asarray(debt_balance, dtype=np.float64)
+            if debt_bal.ndim == 1:
+                debt_bal = debt_bal[:, None]
+            if debt_bal.shape != b_liq_exp.shape:
+                raise ValueError("debt_balance shape must match liquid assets")
+            total_assets = b_liq_exp + a_illiq_exp
+            net_worth = total_assets - debt_bal
+            debt_to_assets = debt_bal / np.maximum(1e-6, total_assets)
+            negative_equity = net_worth < 0.0
+        else:
+            net_worth = None
+            debt_to_assets = None
+            negative_equity = np.zeros_like(liquid_buffer_months, dtype=bool)
+
         is_liquid_constrained = (
-            liquid_buffer_months < self.liquid_buffer_threshold_months
-        ) | (mdsr > self.mdsr_threshold)
+            (liquid_buffer_months < self.liquid_buffer_threshold_months)
+            | (mdsr > self.mdsr_threshold)
+            | negative_equity
+        )
         is_w_htm = is_liquid_constrained & (a_illiq_exp > 0.0)
         is_p_htm = is_liquid_constrained & (a_illiq_exp <= 0.0)
 
@@ -212,6 +262,9 @@ class BufferStockEGMAndVulnerabilityEngine:
             "hank_regime_code": regime_code,
             "mpc_quarterly": mpc_quarterly,
             "merton_optimal_risky_share": merton_share,
+            "net_worth_million_vnd": net_worth,
+            "debt_to_assets_ratio": debt_to_assets,
+            "negative_equity": negative_equity,
         }
 
     def compute_fgt_and_3step_fgls_vep(

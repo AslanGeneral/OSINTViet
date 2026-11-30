@@ -300,7 +300,7 @@ export const ArticleLeftDrawer: React.FC<ArticleLeftDrawerProps> = ({
               <div className="flex items-center justify-between text-xs font-mono text-gray-500 pt-2 border-t border-gray-100">
                 <span>{t('drawer_confidence')}:</span>
                 <span className="font-bold text-brand-dark">
-                  {Math.round((breakdown.confidence_score || 0.95) * 100)}% (Calibrated NLP)
+                  {Math.round(breakdown.confidence_score * 100)}% (Calibrated NLP)
                 </span>
               </div>
 

@@ -32,7 +32,7 @@ from app.pipeline_v2.contracts import (
     RevalidationCheck,
     RevalidationReport,
 )
-from app.pipeline_v2.errors import CacheLogError, PurgeError
+from app.pipeline_v2.errors import CacheLogError, PurgeError, redact_secrets
 
 _TOKEN_RE = re.compile(r"[0-9a-zA-ZÀ-ỹĐđ%]+", re.UNICODE)
 _CITATION_PREFIXES = (
@@ -145,22 +145,30 @@ class Revalidator:
             return vectors
         except Exception as exc:
             self.warnings.append(
-                "Embedding cho re-validation thất bại; dùng fallback từ vựng: "
-                f"{type(exc).__name__}"
+                redact_secrets(
+                    "Embedding cho re-validation thất bại; dùng fallback "
+                    f"từ vựng: {type(exc).__name__}: {exc}"
+                )
             )
             return [None] * len(texts)
 
     # ------------------------------------------------------------------
     # Individual checks
     # ------------------------------------------------------------------
-    def _grounding(
+    async def _grounding(
         self,
         macro: Optional[MacroResult],
         micro: Optional[MicroResult],
         entries: Sequence[CacheLogEntry],
     ) -> RevalidationCheck:
-        entry_ids = {entry.entry_id for entry in entries}
+        entry_by_id = {entry.entry_id: entry for entry in entries}
+        entry_ids = set(entry_by_id)
         failed: List[str] = []
+        # (label, claim/mechanism text, cited entries) pairs whose support is
+        # a real cache entry and therefore can be checked semantically.
+        similarity_pairs: List[
+            tuple[str, str, List[CacheLogEntry]]
+        ] = []
 
         def support_ok(items: Iterable[str]) -> bool:
             for item in items:
@@ -174,6 +182,16 @@ class Revalidator:
                     failed.append(
                         f"macro.claims[{index}] không có support là cache entry "
                         "hoặc nguồn được trích dẫn"
+                    )
+                    continue
+                cited = [
+                    entry_by_id[str(item)]
+                    for item in claim.support
+                    if str(item) in entry_by_id
+                ]
+                if cited:
+                    similarity_pairs.append(
+                        (f"macro.claims[{index}]", claim.text, cited)
                     )
 
         if micro is not None:
@@ -196,6 +214,14 @@ class Revalidator:
                             f"micro.transmission_chains[{index}] sourced nhưng "
                             "thiếu nguồn trích dẫn hợp lệ"
                         )
+                    if chain.source_or_formula in entry_by_id:
+                        similarity_pairs.append(
+                            (
+                                f"micro.transmission_chains[{index}]",
+                                chain.mechanism,
+                                [entry_by_id[chain.source_or_formula]],
+                            )
+                        )
 
         if self.config.require_external_support and macro is not None:
             has_external = any(
@@ -208,11 +234,59 @@ class Revalidator:
                     "không có claim vĩ mô nào trích dẫn nguồn ngoài cache log"
                 )
 
+        threshold = float(self.config.grounding_similarity_threshold)
+        method = "entry-id/source-citation check"
+        if similarity_pairs:
+            corpus_texts: List[str] = []
+            corpus_index: Dict[str, int] = {}
+            for _, _, cited_entries in similarity_pairs:
+                for entry in cited_entries:
+                    if entry.entry_id not in corpus_index:
+                        corpus_index[entry.entry_id] = len(corpus_texts)
+                        corpus_texts.append(entry.content)
+
+            item_texts = [text for _, text, _ in similarity_pairs]
+            vectors = await self._embed(corpus_texts + item_texts)
+            corpus_vectors = vectors[: len(corpus_texts)]
+            item_vectors = vectors[len(corpus_texts):]
+            used_embeddings = any(
+                vector is not None for vector in corpus_vectors
+            )
+            if used_embeddings:
+                method = (
+                    "entry-id/source-citation + embedding cosine "
+                    f"(normalized [0,1], threshold={threshold:.3f})"
+                )
+            else:
+                threshold = float(self.config.lexical_overlap_threshold)
+                method = (
+                    "entry-id/source-citation + token-overlap Jaccard "
+                    f"fallback (threshold={threshold:.3f})"
+                )
+
+            for (label, text, cited_entries), item_vector in zip(
+                similarity_pairs, item_vectors
+            ):
+                best = 0.0
+                for entry in cited_entries:
+                    index = corpus_index[entry.entry_id]
+                    corpus_vector = corpus_vectors[index]
+                    if item_vector is not None and corpus_vector is not None:
+                        score = (_cosine(item_vector, corpus_vector) + 1.0) / 2.0
+                    else:
+                        score = _jaccard(text, entry.content)
+                    best = max(best, score)
+                if best < threshold:
+                    failed.append(
+                        f"{label} chỉ tương đồng {best:.3f} < {threshold:.3f} "
+                        "với cache entry được trích dẫn"
+                    )
+
         return RevalidationCheck(
             name="grounding",
             passed=not failed,
-            failed_items=failed,
-            method="entry-id/source-citation check",
+            failed_items=[redact_secrets(item) for item in failed],
+            method=method,
         )
 
     async def _consistency(
@@ -270,7 +344,7 @@ class Revalidator:
                 else:
                     score = _jaccard(text, corpus_text)
                 best = max(best, score)
-            scored.append((label, best, text[:160]))
+            scored.append((label, best, redact_secrets(text[:160])))
 
         if used_embeddings:
             threshold = float(self.config.consistency_similarity_threshold)
@@ -432,7 +506,7 @@ class Revalidator:
         await store.mark_revalidating(run_id)
 
         checks = [
-            self._grounding(macro, micro, entries),
+            await self._grounding(macro, micro, entries),
             await self._consistency(macro, micro, entries, dry_run=dry_run),
             self._completeness(mode, macro, micro),
             self._mode_integrity(mode, macro, micro),

@@ -78,7 +78,7 @@ class MicroHouseholdOnDemandEngine:
     @staticmethod
     def _macro_payload(
         eco_engine_payload: Dict[str, Any],
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, bool, bool]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         if "F_medoids_terminal" not in eco_engine_payload:
             raise ValueError("eco payload thiếu F_medoids_terminal")
         if "cluster_weights_q" not in eco_engine_payload:
@@ -95,23 +95,23 @@ class MicroHouseholdOnDemandEngine:
             raise ValueError("F_medoids_terminal and cluster_weights_q mismatch")
         weights = weights / max(1e-12, float(np.sum(weights)))
 
-        policy_missing = "optimal_policy_u" not in eco_engine_payload
+        if "optimal_policy_u" not in eco_engine_payload:
+            raise ValueError(
+                "eco payload thiếu optimal_policy_u; không dùng vector 0 thay thế"
+            )
         policy = np.asarray(
-            eco_engine_payload.get("optimal_policy_u", [0.0, 0.0, 0.0]),
-            dtype=np.float64,
+            eco_engine_payload["optimal_policy_u"], dtype=np.float64
         ).reshape(-1)
-        if policy.size != 3:
-            raise ValueError("optimal_policy_u must have 3 entries")
-        stress_missing = "pi_stress_regime2" not in eco_engine_payload
-        stress = float(eco_engine_payload.get("pi_stress_regime2", 0.0))
-        return (
-            factors,
-            weights,
-            policy,
-            max(0.0, min(1.0, stress)),
-            policy_missing,
-            stress_missing,
-        )
+        if policy.size != 3 or not np.all(np.isfinite(policy)):
+            raise ValueError("optimal_policy_u must have 3 finite entries")
+        if "pi_stress_regime2" not in eco_engine_payload:
+            raise ValueError(
+                "eco payload thiếu pi_stress_regime2; không dùng 0 thay thế"
+            )
+        stress = float(eco_engine_payload["pi_stress_regime2"])
+        if not np.isfinite(stress) or stress < 0.0 or stress > 1.0:
+            raise ValueError("pi_stress_regime2 must be in [0, 1]")
+        return factors, weights, policy, stress
 
     def _project_sectoral_prices_from_macro_medoids(
         self,
@@ -144,13 +144,20 @@ class MicroHouseholdOnDemandEngine:
             if profile.get(field) is None
         ]
 
-    def _equivalence(self, profile: Dict[str, Any], p_0: np.ndarray, p_1: np.ndarray) -> np.ndarray:
+    def _equivalence(
+        self,
+        profile: Dict[str, Any],
+        p_0: np.ndarray,
+        p_1: np.ndarray,
+        *,
+        base: bool = False,
+    ) -> np.ndarray:
         method = str(profile.get("equiv_method") or "oecd_modified")
         return self.coli_engine.compute_equivalence_scale(
             np.array([float(profile["n_adults"])]),
             np.array([float(profile["n_children"])]),
             method=method,
-            price_relatives=(p_1 / p_0[None, :])[None, :, :],
+            price_relatives=None if base else (p_1 / p_0[None, :])[None, :, :],
         )
 
     def _market_prices(
@@ -186,8 +193,8 @@ class MicroHouseholdOnDemandEngine:
         require_complete: bool,
     ) -> Dict[str, Any]:
         started = time.perf_counter()
-        factors, weights, policy, stress, policy_missing, stress_missing = (
-            self._macro_payload(eco_engine_payload)
+        factors, weights, policy, stress = self._macro_payload(
+            eco_engine_payload
         )
         missing_core = self._missing(individual_profile, CORE_PROFILE_FIELDS)
         missing_income = self._missing(individual_profile, INCOME_PROFILE_FIELDS)
@@ -212,15 +219,6 @@ class MicroHouseholdOnDemandEngine:
                 str(self.cfg.get("source_note") or ""),
             ],
         }
-        if policy_missing:
-            result["assumptions"].append(
-                "Artifact v5.7 không công bố optimal_policy_u; dùng vector 0 "
-                "và ghi rõ đây là giả định."
-            )
-        if stress_missing:
-            result["assumptions"].append(
-                "Artifact không có pi_stress_regime2; dùng 0 và ghi rõ giả định."
-            )
         if missing_core:
             result["cost_of_living_evaluation"] = None
             result["income_and_buffer_stock_security"] = None
@@ -241,8 +239,9 @@ class MicroHouseholdOnDemandEngine:
             individual_profile["budget_shares_w0"], dtype=np.float64
         )[None, :]
         d_equiv = self._equivalence(individual_profile, p_0, p_1)
+        d_equiv_base = self._equivalence(individual_profile, p_0, p_1, base=True)
         coli = self.coli_engine.evaluate_quaids_and_superlative_indices(
-            x_nom, w_base, p_0, p_1, d_equiv
+            x_nom, w_base, p_0, p_1, d_equiv, d_equiv_base
         )
         result["cost_of_living_evaluation"] = {
             "expected_tornqvist_index_P_T": float(
@@ -360,6 +359,11 @@ class MicroHouseholdOnDemandEngine:
                 rho,
                 erp,
                 variance,
+                debt_balance=(
+                    np.array([float(individual_profile["debt_balance_million_vnd"])])
+                    if individual_profile.get("debt_balance_million_vnd") is not None
+                    else None
+                ),
             )
             merton_share = hank_result["merton_optimal_risky_share"]
 
@@ -381,29 +385,42 @@ class MicroHouseholdOnDemandEngine:
             vep = self.egm_engine.compute_fgt_and_3step_fgls_vep(
                 x_real, self.poverty_line_z, sigma_c, weights
             )
+            carroll = self.egm_engine.compute_carroll_toche_target_buffer(
+                rho,
+                np.array([float(self.cfg["egm_R_gross"])]),
+                np.array([float(self.cfg["egm_beta_disc"])]),
+                np.array([float(self.cfg["egm_gamma_growth"])]),
+                np.array(
+                    [
+                        float(self.cfg["carroll_toche_unemp_prob_base"])
+                        + float(
+                            self.cfg["carroll_toche_unemp_prob_stress"]
+                        )
+                        * stress
+                    ]
+                ),
+            )
+            target_ratio = float(carroll["m_target_ratio"][0])
+            if not np.isfinite(target_ratio):
+                result["assumptions"].append(
+                    "Carroll-Toche target không tồn tại vì điều kiện RIC/GIC "
+                    "hoặc mẫu số không dương; không thay bằng một ngưỡng tùy ý."
+                )
+            net_worth = hank_result["net_worth_million_vnd"]
+            debt_to_assets = hank_result["debt_to_assets_ratio"]
             income_block = {
                 "expected_real_disposable_income_million_vnd": (
                     float(bpp_result["y_post_real"][0] @ weights)
                     if bpp_result is not None
                     else None
                 ),
-                "carroll_toche_target_buffer_ratio": float(
-                    self.egm_engine.compute_carroll_toche_target_buffer(
-                        rho,
-                        np.array([float(self.cfg["egm_R_gross"])]),
-                        np.array([float(self.cfg["egm_beta_disc"])]),
-                        np.array([float(self.cfg["egm_gamma_growth"])]),
-                        np.array(
-                            [
-                                float(self.cfg["carroll_toche_unemp_prob_base"])
-                                + float(
-                                    self.cfg["carroll_toche_unemp_prob_stress"]
-                                )
-                                * stress
-                            ]
-                        ),
-                    )["m_target_ratio"][0]
+                "carroll_toche_target_buffer_ratio": (
+                    target_ratio if np.isfinite(target_ratio) else None
                 ),
+                "carroll_toche_target_defined": bool(
+                    carroll["target_defined"][0]
+                ),
+                "carroll_toche_denominator": float(carroll["denominator"][0]),
                 "carroll_toche_units": (
                     "dimensionless target market-resources ratio "
                     "(m_check^e, not months)"
@@ -420,6 +437,25 @@ class MicroHouseholdOnDemandEngine:
                 ),
                 "merton_optimal_risky_asset_share": float(
                     merton_share[0] @ weights
+                ),
+                "net_worth_million_vnd": (
+                    float(net_worth[0] @ weights)
+                    if net_worth is not None
+                    else None
+                ),
+                "debt_to_assets_ratio": (
+                    float(debt_to_assets[0] @ weights)
+                    if debt_to_assets is not None
+                    else None
+                ),
+                "debt_balance_million_vnd": (
+                    float(individual_profile["debt_balance_million_vnd"])
+                    if individual_profile.get("debt_balance_million_vnd")
+                    is not None
+                    else None
+                ),
+                "negative_equity": bool(
+                    hank_result["negative_equity"][0] @ weights > 0.5
                 ),
                 "egm_borrowing_kink_threshold_m": float(
                     self.egm_engine.solve_egm_policy_function(
@@ -493,7 +529,7 @@ class MicroHouseholdOnDemandEngine:
         import pyarrow.ipc as ipc
 
         started = time.perf_counter()
-        factors, weights, policy, stress, _, _ = self._macro_payload(
+        factors, weights, policy, stress = self._macro_payload(
             eco_engine_payload
         )
         with pa.memory_map(arrow_ipc_path, "r") as mmap_source:
@@ -506,6 +542,11 @@ class MicroHouseholdOnDemandEngine:
         a_illiquid = table["a_illiquid"].chunk(0).to_numpy(zero_copy_only=True)
         debt_service = (
             table["debt_service"].chunk(0).to_numpy(zero_copy_only=True)
+        )
+        debt_balance = (
+            table["debt_balance"].chunk(0).to_numpy(zero_copy_only=True)
+            if "debt_balance" in table.column_names
+            else None
         )
         rho_crra = table["rho_crra"].chunk(0).to_numpy(zero_copy_only=True)
         w_base = np.column_stack(
@@ -526,8 +567,13 @@ class MicroHouseholdOnDemandEngine:
             method="oecd_modified",
             price_relatives=(p_1 / p_0[None, :])[None, :, :],
         )
+        d_equiv_base = self.coli_engine.compute_equivalence_scale(
+            n_adults,
+            n_children,
+            method="oecd_modified",
+        )
         coli = self.coli_engine.evaluate_quaids_and_superlative_indices(
-            x_nom, w_base, p_0, p_1, d_equiv
+            x_nom, w_base, p_0, p_1, d_equiv, d_equiv_base
         )
         erp, variance, _, _, _ = self._market_prices(factors, weights, stress)
         hank = self.egm_engine.classify_two_asset_hank_and_merton_share(
@@ -539,6 +585,7 @@ class MicroHouseholdOnDemandEngine:
             rho_crra,
             erp,
             variance,
+            debt_balance=debt_balance,
         )
         sigma_c = np.full_like(
             coli["x_real_equivalized"],
@@ -558,30 +605,44 @@ class MicroHouseholdOnDemandEngine:
         iqr = max(1e-6, q75 - q25)
         kelley_skew = ((q90 - q50) - (q50 - q10)) / max(1e-6, q90 - q10)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        net_worth = hank["net_worth_million_vnd"]
+        debt_to_assets = hank["debt_to_assets_ratio"]
+        population_aggregates = {
+            "fgt_p0_headcount_rate": vep["aggregate_fgt_p0"],
+            "fgt_p1_poverty_gap": vep["aggregate_fgt_p1"],
+            "fgt_p2_squared_severity": vep["aggregate_fgt_p2"],
+            "vulnerable_household_share_vep_gt_029": vep[
+                "aggregate_vulnerable_share_gt_029"
+            ],
+            "high_fragility_share_vep_gt_050": vep[
+                "aggregate_high_fragility_share_gt_050"
+            ],
+            "poor_htm_share": float(
+                np.mean((hank["hank_regime_code"] == 2) @ weights)
+            ),
+            "wealthy_htm_share": float(
+                np.mean((hank["hank_regime_code"] == 1) @ weights)
+            ),
+            "population_weighted_quarterly_mpc": float(
+                np.mean(hank["mpc_quarterly"] @ weights)
+            ),
+            "negative_equity_share": float(
+                np.mean(hank["negative_equity"] @ weights)
+            ),
+        }
+        if net_worth is not None:
+            population_aggregates[
+                "population_weighted_net_worth_million_vnd"
+            ] = float(np.mean(net_worth @ weights))
+        if debt_to_assets is not None:
+            population_aggregates[
+                "population_weighted_debt_to_assets_ratio"
+            ] = float(np.mean(debt_to_assets @ weights))
         return {
             "execution_mode": "population_cross_section",
             "n_households_evaluated": int(x_nom.shape[0]),
             "latency_ms": round(elapsed_ms, 4),
-            "population_aggregates": {
-                "fgt_p0_headcount_rate": vep["aggregate_fgt_p0"],
-                "fgt_p1_poverty_gap": vep["aggregate_fgt_p1"],
-                "fgt_p2_squared_severity": vep["aggregate_fgt_p2"],
-                "vulnerable_household_share_vep_gt_029": vep[
-                    "aggregate_vulnerable_share_gt_029"
-                ],
-                "high_fragility_share_vep_gt_050": vep[
-                    "aggregate_high_fragility_share_gt_050"
-                ],
-                "poor_htm_share": float(
-                    np.mean((hank["hank_regime_code"] == 2) @ weights)
-                ),
-                "wealthy_htm_share": float(
-                    np.mean((hank["hank_regime_code"] == 1) @ weights)
-                ),
-                "population_weighted_quarterly_mpc": float(
-                    np.mean(hank["mpc_quarterly"] @ weights)
-                ),
-            },
+            "population_aggregates": population_aggregates,
             "distributional_pqr_quartet_feedback": {
                 "median_vep": float(q50),
                 "iqr_dispersion": float(iqr),

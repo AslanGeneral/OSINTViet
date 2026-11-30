@@ -8,7 +8,8 @@
 import os
 import json
 import hashlib
-from typing import Dict, Any, List
+import tempfile
+from typing import Dict, Any, List, Optional
 from app.core.config import settings
 
 COMPILED_MEMORY_PATH = os.getenv(
@@ -17,25 +18,54 @@ COMPILED_MEMORY_PATH = os.getenv(
 
 
 class NegativeMemoryCompiler:
-    def __init__(self, decay_factor: float = None):
+    def __init__(
+        self,
+        decay_factor: float = None,
+        *,
+        compiled_memory_path: Optional[str] = None,
+    ):
         self.decay_factor = (
             settings.NEGATIVE_MEMORY_DECAY_FACTOR
             if decay_factor is None else decay_factor
         )
+        # A run-scoped path prevents concurrent runs from sharing (and
+        # corrupting) one mutable JSON store.
+        self.compiled_memory_path = (
+            str(compiled_memory_path).strip()
+            if compiled_memory_path
+            else COMPILED_MEMORY_PATH
+        )
 
     def _load_store(self) -> Dict[str, List[Dict[str, Any]]]:
-        if not os.path.exists(COMPILED_MEMORY_PATH):
+        if not self.compiled_memory_path or not os.path.exists(
+            self.compiled_memory_path
+        ):
             return {}
         try:
-            with open(COMPILED_MEMORY_PATH, "r", encoding="utf-8") as f:
+            with open(self.compiled_memory_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
     def _save_store(self, store: Dict[str, List[Dict[str, Any]]]):
-        with open(COMPILED_MEMORY_PATH, "w", encoding="utf-8") as f:
-            json.dump(store, f, ensure_ascii=False, indent=2)
+        if not self.compiled_memory_path:
+            raise RuntimeError(
+                "NegativeMemoryCompiler: compiled_memory_path đang rỗng."
+            )
+        target = os.path.abspath(self.compiled_memory_path)
+        directory = os.path.dirname(target) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".compiled_memory_", suffix=".json", dir=directory
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(store, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, target)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
     def compile_to_long_term(self, domain_tag: str, negative_constraints: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """

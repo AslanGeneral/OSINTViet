@@ -23,6 +23,7 @@ export const ParametersView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const countries = [
     { key: 'vietnam', label: 'Việt Nam 🇻🇳', flag: '🇻🇳', nameVi: 'Việt Nam', nameEn: 'Vietnam' },
@@ -33,14 +34,25 @@ export const ParametersView: React.FC = () => {
 
   useEffect(() => {
     setLoading(true);
+    setLoadError(null);
     fetchParameters(selectedCountry)
-      .then((res) => setData(res))
-      .catch((err) => console.error(err))
+      .then((res) => {
+        setData(res);
+        if (res.data_source === 'unavailable') {
+          setLoadError(res.error || 'Chưa có dữ liệu Trading Economics cho quốc gia này.');
+        }
+      })
+      .catch((err) => {
+        setData(null);
+        setLoadError(err.message || 'Không tải được dữ liệu chỉ số.');
+      })
       .finally(() => setLoading(false));
   }, [selectedCountry]);
 
   const handleLiveScrape = async () => {
     setRefreshing(true);
+    setNotice(null);
+    setLoadError(null);
     setNotice(
       language === 'vi'
         ? 'Đang kết nối bot Chromium Playwright không đầu (headless) cào dữ liệu từ TradingEconomics...'
@@ -48,21 +60,31 @@ export const ParametersView: React.FC = () => {
     );
     try {
       await triggerLiveScrape(selectedCountry);
-      // Re-fetch parameters after triggering
-      setTimeout(async () => {
-        const fresh = await fetchParameters(selectedCountry);
-        setData(fresh);
-        setRefreshing(false);
+      let fresh: ParametersData | null = null;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        fresh = await fetchParameters(selectedCountry);
+        if (fresh.data_source !== 'unavailable') {
+          break;
+        }
+      }
+      setData(fresh);
+      if (!fresh || fresh.data_source === 'unavailable') {
+        setNotice(null);
+        setLoadError(fresh?.error || 'Cào dữ liệu chưa trả về chỉ số nào. Vui lòng thử lại sau.');
+      } else {
         setNotice(
           language === 'vi'
-            ? 'Đã đồng bộ dữ liệu mới nhất từ TradingEconomics thành công!'
-            : 'Successfully synchronized fresh metrics from TradingEconomics!'
+            ? `Đã đồng bộ dữ liệu TradingEconomics (${fresh.data_source}).`
+            : `TradingEconomics data synchronized (${fresh.data_source}).`
         );
         setTimeout(() => setNotice(null), 5000);
-      }, 1500);
-    } catch (err) {
+      }
+    } catch (err: any) {
+      setNotice(null);
+      setLoadError(err?.message || 'Lỗi kích hoạt headless browser');
+    } finally {
       setRefreshing(false);
-      setNotice('Lỗi kích hoạt headless browser');
     }
   };
 
@@ -100,11 +122,25 @@ export const ParametersView: React.FC = () => {
           </div>
         </div>
 
-        {/* Notice alert */}
+        {/* Notice and failure alerts */}
         {notice && (
           <div className="mt-4 p-3 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-mono flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
             <span>{notice}</span>
+          </div>
+        )}
+        {loadError && (
+          <div className="mt-4 p-3 bg-red-50 border border-red-200 text-red-900 text-xs font-mono flex items-start gap-2">
+            <RefreshCw className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+            <span>{loadError}</span>
+          </div>
+        )}
+        {data && (
+          <div className="mt-4 flex flex-wrap items-center gap-3 text-[11px] font-mono text-gray-500">
+            <span className="px-2 py-0.5 bg-gray-100 border border-gray-200">
+              data_source: {data.data_source}
+            </span>
+            {data.fetched_at && <span>fetched_at: {data.fetched_at}</span>}
           </div>
         )}
 
@@ -154,8 +190,13 @@ export const ParametersView: React.FC = () => {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {data?.stocks.length === 0 && (
+            <div className="sm:col-span-2 lg:col-span-4 p-4 bg-gray-50 border border-gray-200 text-xs font-mono text-gray-500">
+              Không có dữ liệu chỉ số cổ phiếu. Hãy chạy cào dữ liệu Trading Economics.
+            </div>
+          )}
           {data?.stocks.map((stock, idx) => {
-            const isUp = stock.pct_change >= 0;
+            const isUp = (stock.pct_change ?? 0) >= 0;
             return (
               <div
                 key={idx}
@@ -170,8 +211,9 @@ export const ParametersView: React.FC = () => {
                       }`}
                     >
                       {isUp ? <ArrowUpRight className="w-3 h-3 mr-0.5" /> : <ArrowDownRight className="w-3 h-3 mr-0.5" />}
-                      {stock.pct_change > 0 ? '+' : ''}
-                      {stock.pct_change}%
+                      {stock.pct_change === null
+                        ? '—'
+                        : `${stock.pct_change > 0 ? '+' : ''}${stock.pct_change}%`}
                     </span>
                   </div>
                   <div className="text-[11px] text-gray-500 truncate mb-2">{stock.name}</div>
@@ -181,8 +223,12 @@ export const ParametersView: React.FC = () => {
                 </div>
 
                 <div className="pt-3 border-t border-gray-100 flex items-center justify-between text-[10px] font-mono text-gray-400 mt-4">
-                  <span>Chênh lệch: {stock.change > 0 ? '+' : ''}{stock.change}</span>
-                  <span>Biên: {stock.low} - {stock.high}</span>
+                  <span>
+                    Chênh lệch: {stock.change === null ? '—' : `${stock.change > 0 ? '+' : ''}${stock.change}`}
+                  </span>
+                  <span>
+                    Biên: {stock.low ?? '—'} - {stock.high ?? '—'}
+                  </span>
                 </div>
               </div>
             );
@@ -226,6 +272,13 @@ export const ParametersView: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
+              {data?.indicators.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="p-4 text-center text-gray-500 font-mono text-xs">
+                    Không có chỉ số kinh tế nào. Chạy cào dữ liệu Trading Economics để lấy dữ liệu thật.
+                  </td>
+                </tr>
+              )}
               {data?.indicators.map((ind, idx) => {
                 const isHighRisk = ind.code === 'CPI' && ind.value > 3.5;
                 return (
@@ -239,7 +292,7 @@ export const ParametersView: React.FC = () => {
                       </span>
                     </td>
                     <td className="py-3 px-4 text-gray-500">
-                      {ind.previous} {ind.unit}
+                      {ind.previous === null ? '—' : `${ind.previous} ${ind.unit}`}
                     </td>
                     <td className="py-3 px-4 text-gray-500">
                       {ind.frequency}
@@ -273,10 +326,22 @@ export const ParametersView: React.FC = () => {
 
         <div className="p-3 bg-gray-50 border-t border-gray-200 text-[11px] font-mono text-gray-500 flex flex-col sm:flex-row justify-between items-center gap-2">
           <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>Orchestration Status: Active • Connected with backend workflow</span>
+            <span
+              className={`w-2 h-2 rounded-full ${
+                data?.data_source === 'live'
+                  ? 'bg-emerald-500'
+                  : data?.data_source === 'cache'
+                  ? 'bg-amber-500'
+                  : 'bg-gray-400'
+              }`}
+            ></span>
+            <span>
+              Nguồn dữ liệu: {data?.data_source || (loading ? 'đang tải' : 'chưa có')}
+            </span>
           </div>
-          <div>Cập nhật lúc: {data?.last_updated ? new Date(data.last_updated).toLocaleTimeString() : 'Vừa xong'}</div>
+          <div>
+            Cập nhật lúc: {data?.last_updated ? new Date(data.last_updated).toLocaleString() : 'chưa có'}
+          </div>
         </div>
       </div>
     </div>

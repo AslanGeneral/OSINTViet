@@ -77,6 +77,23 @@ def new_run_id() -> str:
     return f"wf_{stamp}_{uuid.uuid4().hex[:8]}"
 
 
+def _is_default_theory_registry(
+    registered: Any, disabled: Any
+) -> bool:
+    """Return True when v5.7 is active and legacy ARIMA is excluded.
+
+    Exclusion may be achieved by the shared registry no longer containing the
+    legacy plugin (standalone runs) or by the run-scoped disabled list used by
+    concurrent runs.  The latter must not mutate the registry.
+    """
+    registered_names = set(registered)
+    disabled_names = set(disabled)
+    return "macro_stress_v57" in registered_names and (
+        "arima_garch" not in registered_names
+        or "arima_garch" in disabled_names
+    )
+
+
 def _write_json(path: Path, value: Any) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -304,26 +321,29 @@ class FullCircleWorkflow:
             # 4. Orchestrator with JSON-constrained calls + v5.7 plugin
             # ---------------------------------------------------------
             load_plugins()
-            if not settings.MACRO_STRESS_ENABLE_LEGACY_ARIMA_THEORY:
-                hub.theory_algorithms.pop("arima_garch", None)
-                hub.theory_algorithms.pop("arima_garch_legacy", None)
+            # Excluding the legacy ARIMA plugin is per-run; the shared plugin
+            # registry is never mutated, so concurrent runs stay isolated.
+            disabled_theory_algorithms = (
+                []
+                if settings.MACRO_STRESS_ENABLE_LEGACY_ARIMA_THEORY
+                else ["arima_garch", "arima_garch_legacy"]
+            )
             macro_invocation_dir = run_dir / "macro_stress_invocations"
             macro_invocation_dir.mkdir(parents=True, exist_ok=True)
             envelope.artifacts["macro_stress_invocations_dir"] = str(
                 macro_invocation_dir
             )
-            os.environ["MACRO_STRESS_ARTIFACT_PATH"] = macro_result_path
-            os.environ["MACRO_STRESS_INVOCATION_DIR"] = str(macro_invocation_dir)
             if "macro_stress_v57" not in hub.theory_algorithms:
                 raise RuntimeError("macro_stress_v57 theory plugin did not register")
 
-            # Isolate negative memory to this run.  The module constant is
-            # read by NegativeMemoryCompiler at call time.
-            import app.memory.negative_memory_compiler as negative_memory_module
-
+            # Run-scoped paths are passed explicitly to the pipeline.  No
+            # os.environ or module-global mutation can leak into another run.
             compiled_memory_path = run_dir / "verifier_compiled_memory.json"
-            negative_memory_module.COMPILED_MEMORY_PATH = str(compiled_memory_path)
             envelope.artifacts["compiled_memory_json"] = str(compiled_memory_path)
+            theory_context = {
+                "artifact_path": str(macro_result_path),
+                "invocation_dir": str(macro_invocation_dir),
+            }
 
             effective_query = query or self._build_query(
                 accepted_article, accepted_analysis, macro_request
@@ -340,25 +360,24 @@ class FullCircleWorkflow:
             ]
 
             blackboard = SharedBlackboard(task_id=run_id)
-            pipeline = UniversalCoScientistPipeline(router, blackboard)
-            # The live article was fetched with headless Chromium.  Existing
-            # sample ingestors would add other HTTP-fetched articles to the
-            # same run, making the envelope and SQLite/Chroma evidence
-            # ambiguous.  Disable only the raw-data ingestor hooks for the
-            # duration of the orchestration; critics/sandbox/theory plugins
-            # remain registered.
-            original_ingestors = dict(hub.data_ingestors)
-            disabled_ingestors = sorted(original_ingestors)
-            hub.data_ingestors.clear()
-            try:
-                output = await pipeline.run(
-                    effective_query,
-                    domain_tag,
-                    raw_sources,
-                    parameter_bounds=parameter_bounds,
-                )
-            finally:
-                hub.data_ingestors.update(original_ingestors)
+            # The live article was fetched with headless Chromium.  The
+            # pipeline receives an explicit flag instead of clearing the
+            # global registry, which would also affect concurrent runs.
+            disabled_ingestors = sorted(hub.data_ingestors)
+            pipeline = UniversalCoScientistPipeline(
+                router,
+                blackboard,
+                theory_context=theory_context,
+                compiled_memory_path=str(compiled_memory_path),
+                disable_ingestors=True,
+                disabled_theory_algorithms=disabled_theory_algorithms,
+            )
+            output = await pipeline.run(
+                effective_query,
+                domain_tag,
+                raw_sources,
+                parameter_bounds=parameter_bounds,
+            )
             envelope.orchestration_output = output.model_dump(mode="json")
             envelope.orchestration_meta = {
                 "task_id": output.task_id,
@@ -370,7 +389,12 @@ class FullCircleWorkflow:
                 ),
                 "blackboard_state": blackboard.state,
                 "negative_constraints": blackboard.negative_constraints,
-                "theory_algorithms": sorted(hub.theory_algorithms.keys()),
+                "theory_algorithms": [
+                    name
+                    for name in sorted(hub.theory_algorithms.keys())
+                    if name not in disabled_theory_algorithms
+                ],
+                "disabled_theory_algorithms": disabled_theory_algorithms,
                 "disabled_ingestor_plugins": disabled_ingestors,
                 "router": type(router).__name__,
                 "model": getattr(router, "last_model", self.model),
@@ -850,11 +874,17 @@ class FullCircleWorkflow:
             f"{matching_invocations}/{len(invocations)} receipts match "
             f"artifact_sha256={getattr(macro_artifact, 'artifact_sha256', '')[:16]}...",
         )
+        disabled_theory = set(
+            envelope.orchestration_meta.get("disabled_theory_algorithms") or []
+        )
         add(
             "macro_stress_v57_is_default_theory",
-            "macro_stress_v57" in hub.theory_algorithms
-            and "arima_garch" not in hub.theory_algorithms,
-            f"theory_algorithms={sorted(hub.theory_algorithms)}",
+            _is_default_theory_registry(
+                hub.theory_algorithms, disabled_theory
+            ),
+            "registered="
+            f"{sorted(hub.theory_algorithms)} "
+            f"disabled={sorted(disabled_theory)}",
         )
 
         # Orchestrator output shape and viable sandbox proof.

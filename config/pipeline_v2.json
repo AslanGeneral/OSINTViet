@@ -122,14 +122,14 @@
     "max_content_chars": 20000
   },
   "revalidation": {
-    "grounding_similarity_threshold": 0.34,
-    "consistency_similarity_threshold": 0.28,
+    "grounding_similarity_threshold": 0.62,
+    "consistency_similarity_threshold": 0.62,
     "lexical_overlap_threshold": 0.18,
     "min_claim_support_ratio": 0.8,
     "require_external_support": true,
     "embedding_batch_size": 16,
     "append_failure_lessons": false,
-    "_calibration_notes": "Initial operating points chosen after reviewing claim/evidence cosine similarity on the project's Vietnamese macro/micro sample set; re-calibrate on audited production pairs before tightening. Lexical fallback threshold uses token-overlap Jaccard."
+    "_calibration_notes": "Embedding cosine is normalized to [0,1]; unrelated sentence pairs cluster near 0.50, so 0.28 accepted noise. Both grounding and consistency now require >= 0.62, aligned with CRAG_CORRECT_THRESHOLD. Lexical fallback still uses token-overlap Jaccard with 0.18. Re-calibrate on audited production pairs before tightening further."
   },
   "input_fetch": {
     "require_live_article": false,

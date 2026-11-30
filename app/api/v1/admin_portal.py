@@ -1,15 +1,21 @@
 """Admin Portal API for article publishing, system telemetry, API testing, live frontend customization, and Unified API Distributor connection."""
 
 import hashlib
+import ipaddress
 import json
+import logging
 import os
+import socket
+import tempfile
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlmodel import select
 
 from app.core.config import settings
@@ -20,6 +26,9 @@ from app.models.cache_log import CachePurgeAuditRow
 from app.models.workflow_run import WorkflowRun
 from app.scrapers.scraper_worker import scraper_orchestrator
 from app.services.embedding_engine import embedding_engine
+from app.services.llm_engine import apply_unified_api_config
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["Admin Portal & System Control"])
 
@@ -27,13 +36,64 @@ CONFIG_FILE_PATH = os.path.join(os.path.dirname(__file__), "../../../config/site
 UNIFIED_API_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "../../../config/unified_api_config.json")
 
 
+def _validate_public_base_url(base_url: str) -> str:
+    """Reject non-HTTP(S) and non-public distributor URLs (SSRF guard).
+
+    Literal IPs and every address returned by DNS must be globally routable.
+    This blocks localhost, RFC1918, link-local, metadata and other reserved
+    targets before an admin-authenticated request can reach them.
+    """
+    url = (base_url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Base URL không được để trống.")
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(status_code=400, detail="Base URL chỉ chấp nhận http hoặc https.")
+    if not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Base URL không có hostname hợp lệ.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Base URL không được chứa thông tin đăng nhập.")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Base URL có cổng không hợp lệ.") from exc
+
+    try:
+        infos = socket.getaddrinfo(
+            parsed.hostname, port, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Không phân giải được hostname {parsed.hostname!r}.",
+        ) from exc
+
+    addresses = {info[4][0] for info in infos if info and info[4]}
+    if not addresses:
+        raise HTTPException(status_code=400, detail="Base URL không phân giải được địa chỉ IP.")
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Base URL phân giải ra IP không hợp lệ.") from exc
+        if not ip.is_global:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Base URL trỏ tới địa chỉ nội bộ/không công khai "
+                    f"({address}). Chỉ cho phép endpoint công khai."
+                ),
+            )
+    return url
+
+
 def _read_site_config() -> Dict[str, Any]:
     if os.path.exists(CONFIG_FILE_PATH):
         try:
             with open(CONFIG_FILE_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Cannot read site config at %s: %s", CONFIG_FILE_PATH, exc)
     return {
         "site_title": "OSINT Monitor",
         "project_name": "OSINT Monitor",
@@ -60,21 +120,52 @@ def _read_unified_api_config() -> Dict[str, Any]:
         try:
             with open(UNIFIED_API_CONFIG_PATH, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            # Fail closed: a corrupt config is reported as disabled instead of
+            # crashing every admin read. The caller never receives a raw key.
+            logger.warning(
+                "Cannot read unified API config at %s: %s",
+                UNIFIED_API_CONFIG_PATH,
+                exc,
+            )
     return {
         "enabled": False,
         "provider_name": "OpenRouter",
-        "api_key": settings.CLOUD_API_KEY,
+        "api_key": "",
         "base_url": settings.CLOUD_API_BASE_URL or "https://openrouter.ai/api/v1",
         "model_name": settings.CLOUD_MODEL_NAME or "google/gemini-2.0-flash-exp:free",
     }
 
 
 def _write_unified_api_config(cfg: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(UNIFIED_API_CONFIG_PATH)), exist_ok=True)
-    with open(UNIFIED_API_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """Write the config atomically with owner-only permissions when possible."""
+    target = os.path.abspath(UNIFIED_API_CONFIG_PATH)
+    directory = os.path.dirname(target)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".unified_api_", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+# =====================================================================
+# 0. Xác thực Admin
+# =====================================================================
+@router.post("/verify", dependencies=[Depends(verify_admin)])
+async def verify_admin_passcode():
+    """Xác thực passcode Admin. Frontend gọi endpoint này trước khi mở portal."""
+    return {"authenticated": True, "message": "Xác thực quản trị thành công."}
 
 
 # =====================================================================
@@ -82,7 +173,11 @@ def _write_unified_api_config(cfg: Dict[str, Any]) -> None:
 # =====================================================================
 @router.get("/site-config")
 async def get_site_config():
-    """Lấy cấu hình hiển thị nội dung và cờ tính năng frontend."""
+    """Lấy cấu hình hiển thị nội dung và cờ tính năng frontend.
+
+    Endpoint này công khai vì mọi trang cần đọc nội dung hiển thị.  Ghi cấu
+    hình thì bắt buộc passcode.
+    """
     return _read_site_config()
 
 
@@ -102,7 +197,7 @@ class SiteConfigPayload(BaseModel):
     custom_notice: Optional[str] = None
 
 
-@router.post("/site-config")
+@router.post("/site-config", dependencies=[Depends(verify_admin)])
 async def update_site_config(payload: SiteConfigPayload):
     """Cập nhật các chuỗi text hiển thị và bật/tắt tính năng trên frontend."""
     current = _read_site_config()
@@ -116,14 +211,20 @@ async def update_site_config(payload: SiteConfigPayload):
 # 2. Unified API Distributor Config & Test
 # =====================================================================
 class UnifiedApiPayload(BaseModel):
-    enabled: bool = True
+    enabled: bool = False
     provider_name: str = "OpenRouter"
-    api_key: str = Field(..., description="API Key từ Unified Distributor (OpenRouter, OneAPI, v.v.)")
+    api_key: Optional[str] = Field(
+        None,
+        description=(
+            "API Key từ Unified Distributor. Bỏ trống khi cập nhật để giữ khóa "
+            "đã lưu; gửi chuỗi rỗng cũng được hiểu là giữ nguyên."
+        ),
+    )
     base_url: str = Field("https://openrouter.ai/api/v1", description="Base URL của distributor")
     model_name: str = Field("google/gemini-2.0-flash-exp:free", description="Mã mô hình AI")
 
 
-@router.get("/unified-api")
+@router.get("/unified-api", dependencies=[Depends(verify_admin)])
 async def get_unified_api_config():
     """Lấy thông tin cấu hình Unified API Distributor hiện tại."""
     cfg = _read_unified_api_config()
@@ -142,30 +243,55 @@ async def get_unified_api_config():
     }
 
 
-@router.post("/unified-api")
+@router.post("/unified-api", dependencies=[Depends(verify_admin)])
 async def update_unified_api_config(payload: UnifiedApiPayload):
-    """Lưu và kích hoạt Unified API Distributor cho toàn bộ hệ thống."""
-    cfg_data = payload.model_dump()
+    """Lưu cấu hình và áp dụng (hoặc gỡ) distributor một cách tường minh."""
+    base_url = _validate_public_base_url(payload.base_url)
+    model_name = payload.model_name.strip()
+    provider_name = payload.provider_name.strip() or "OpenRouter"
+    if not model_name:
+        raise HTTPException(status_code=400, detail="Tên mô hình không được để trống.")
+
+    current = _read_unified_api_config()
+    submitted_key = (payload.api_key or "").strip()
+    effective_key = submitted_key or str(current.get("api_key") or "").strip()
+    if payload.enabled and not effective_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Không thể bật distributor khi chưa có API key.",
+        )
+
+    cfg_data = {
+        "enabled": bool(payload.enabled),
+        "provider_name": provider_name,
+        # An empty submission preserves the stored key; it is never echoed back.
+        "api_key": effective_key,
+        "base_url": base_url,
+        "model_name": model_name,
+    }
     _write_unified_api_config(cfg_data)
 
-    # Cập nhật cài đặt runtime
-    settings.CLOUD_API_KEY = payload.api_key.strip()
-    settings.CLOUD_API_BASE_URL = payload.base_url.strip()
-    settings.CLOUD_MODEL_NAME = payload.model_name.strip()
-    
-    if payload.enabled and settings.CLOUD_API_KEY:
-        settings.LLM_PROVIDER = "openai_compatible"
-        os.environ["OSINT_BYOK_API_KEY"] = settings.CLOUD_API_KEY
-        os.environ["OSINT_BYOK_BASE_URL"] = settings.CLOUD_API_BASE_URL
-        os.environ["OSINT_BYOK_MODEL"] = settings.CLOUD_MODEL_NAME
+    try:
+        applied = apply_unified_api_config(UNIFIED_API_CONFIG_PATH)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if applied:
+        message = (
+            f"Đã lưu và kích hoạt Unified API Distributor ({provider_name}) thành công!"
+        )
     else:
-        settings.LLM_PROVIDER = "local_ollama"
+        message = (
+            "Đã lưu cấu hình. Unified API Distributor đang tắt; hệ thống trở về "
+            "LLM provider mặc định."
+        )
 
     return {
-        "message": f"Đã lưu và kích hoạt Unified API Distributor ({payload.provider_name}) thành công!",
+        "message": message,
         "provider": settings.LLM_PROVIDER,
         "model": settings.CLOUD_MODEL_NAME,
         "base_url": settings.CLOUD_API_BASE_URL,
+        "enabled": applied,
     }
 
 
@@ -175,16 +301,31 @@ class UnifiedApiTestPayload(BaseModel):
     model_name: Optional[str] = None
 
 
-@router.post("/unified-api/test")
+@router.post("/unified-api/test", dependencies=[Depends(verify_admin)])
 async def test_unified_api_distributor(payload: Optional[UnifiedApiTestPayload] = None):
     """Kiểm tra kết nối trực tiếp đến Unified API Distributor bằng cách gửi prompt ngắn."""
     cfg = _read_unified_api_config()
-    api_key = (payload and payload.api_key) or cfg.get("api_key") or settings.CLOUD_API_KEY
-    base_url = (payload and payload.base_url) or cfg.get("base_url") or settings.CLOUD_API_BASE_URL or "https://openrouter.ai/api/v1"
-    model_name = (payload and payload.model_name) or cfg.get("model_name") or settings.CLOUD_MODEL_NAME or "google/gemini-2.0-flash-exp:free"
+    api_key = (
+        (payload.api_key.strip() if payload and payload.api_key else "")
+        or str(cfg.get("api_key") or "").strip()
+        or settings.CLOUD_API_KEY.strip()
+    )
+    base_url = (
+        (payload.base_url.strip() if payload and payload.base_url else "")
+        or str(cfg.get("base_url") or "").strip()
+        or settings.CLOUD_API_BASE_URL.strip()
+        or "https://openrouter.ai/api/v1"
+    )
+    model_name = (
+        (payload.model_name.strip() if payload and payload.model_name else "")
+        or str(cfg.get("model_name") or "").strip()
+        or settings.CLOUD_MODEL_NAME.strip()
+        or "google/gemini-2.0-flash-exp:free"
+    )
 
     if not api_key:
         raise HTTPException(status_code=400, detail="Chưa có API key để kiểm tra kết nối!")
+    base_url = _validate_public_base_url(base_url)
 
     clean_base = base_url.rstrip("/")
     url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
@@ -244,7 +385,7 @@ class CreateArticleRequest(BaseModel):
     domain_tag: str = "macro_econ"
 
 
-@router.post("/articles")
+@router.post("/articles", dependencies=[Depends(verify_admin)])
 async def create_new_article(req: CreateArticleRequest):
     """Đăng tải bài viết phân tích vĩ mô mới vào cơ sở dữ liệu."""
     article_id = hashlib.sha256(f"{req.title}-{time.time()}".encode()).hexdigest()
@@ -275,14 +416,36 @@ async def create_new_article(req: CreateArticleRequest):
         session.add(new_article)
         await session.commit()
 
+    vector_indexed = False
+    try:
+        index_text = f"{req.title}. {req.chapeau}\n\n{req.content}"
+        vector_indexed = bool(
+            await embedding_engine.index_article(
+                article_id=article_id,
+                text=index_text,
+                metadata={
+                    "article_id": article_id,
+                    "title": req.title[:500],
+                    "source": req.source[:200],
+                    "link": (req.url or "")[:1000],
+                    "domain_tag": req.domain_tag[:120],
+                    "score": 0.95,
+                },
+                persist_to_db=False,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Cannot index article %s into ChromaDB: %s", article_id, exc)
+
     return {
         "message": "Bài viết đã được đăng tải thành công!",
         "article_id": article_id,
         "title": req.title,
+        "vector_indexed": vector_indexed,
     }
 
 
-@router.delete("/articles")
+@router.delete("/articles", dependencies=[Depends(verify_admin)])
 async def purge_articles(article_id: Optional[str] = Query(None, description="ID bài viết cần xóa, bỏ trống để xóa toàn bộ")):
     """Xóa bài viết hoặc xóa toàn bộ bài viết mẫu để trả về trạng thái trống (null)."""
     async with async_session_factory() as session:
@@ -292,31 +455,43 @@ async def purge_articles(article_id: Optional[str] = Query(None, description="ID
                 raise HTTPException(status_code=404, detail="Không tìm thấy bài viết")
             await session.delete(article)
             await session.commit()
+            embedding_engine.delete_articles([article_id])
             return {"message": f"Đã xóa bài viết {article_id}", "deleted_count": 1}
         else:
             res = await session.execute(select(Article))
             all_rows = list(res.scalars().all())
+            deleted_ids = [row.id for row in all_rows]
             for row in all_rows:
                 await session.delete(row)
             await session.commit()
+            embedding_engine.delete_articles(deleted_ids if deleted_ids else None)
             return {"message": "Đã xóa toàn bộ bài viết mẫu. Hệ thống hiện ở trạng thái trống (null).", "deleted_count": len(all_rows)}
 
 
 # =====================================================================
 # 4. Quản lý token, kiểm tra hệ thống và tần suất cào tự động (IV.2)
 # =====================================================================
-@router.get("/system-stats")
+@router.get("/system-stats", dependencies=[Depends(verify_admin)])
 async def get_system_stats():
     """Lấy số liệu tổng quan hệ thống, trạng thái token và cơ sở dữ liệu."""
     async with async_session_factory() as session:
-        res_articles = await session.execute(select(Article))
-        articles_count = len(list(res_articles.scalars().all()))
-
-        res_runs = await session.execute(select(WorkflowRun))
-        runs_count = len(list(res_runs.scalars().all()))
-
-        res_audits = await session.execute(select(CachePurgeAuditRow))
-        audits_count = len(list(res_audits.scalars().all()))
+        articles_count = int(
+            (await session.execute(select(func.count()).select_from(Article))).scalar_one()
+        )
+        runs_count = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(WorkflowRun)
+                )
+            ).scalar_one()
+        )
+        audits_count = int(
+            (
+                await session.execute(
+                    select(func.count()).select_from(CachePurgeAuditRow)
+                )
+            ).scalar_one()
+        )
 
     def mask_key(k: str) -> str:
         if not k:
@@ -360,7 +535,7 @@ class ApiTestRequest(BaseModel):
     target: str = Field(..., description="Mục tiêu test: 'database', 'embedding', 'llm', 'scraper'")
 
 
-@router.post("/test-api")
+@router.post("/test-api", dependencies=[Depends(verify_admin)])
 async def run_api_test(req: ApiTestRequest):
     """Kiểm tra hoạt động và đo độ trễ (latency) của các API backend."""
     target = req.target.lower().strip()
@@ -378,67 +553,151 @@ async def run_api_test(req: ApiTestRequest):
 
     elif target == "embedding":
         try:
-            status = embedding_engine.provider_status()
+            vectors = await embedding_engine.get_embeddings_batch(
+                ["embedding health probe"], input_type="search_query"
+            )
+            if not vectors or vectors[0] is None:
+                raise RuntimeError("Embedding provider trả về vector rỗng.")
             latency_ms = round((time.time() - start_time) * 1000, 2)
-            return {"status": "success", "target": "embedding", "latency_ms": latency_ms, "details": status}
+            return {
+                "status": "success",
+                "target": "embedding",
+                "latency_ms": latency_ms,
+                "dimension": int(len(vectors[0])),
+                "details": embedding_engine.provider_status(),
+            }
         except Exception as e:
             return {"status": "error", "target": "embedding", "error": str(e)}
 
     elif target == "llm":
         try:
+            provider = settings.LLM_PROVIDER
+            if provider == "local_ollama":
+                url = f"{settings.LOCAL_OLLAMA_URL.rstrip('/')}/api/tags"
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    res = await client.get(url)
+                    res.raise_for_status()
+                    models = [
+                        str(item.get("name") or "")
+                        for item in (res.json().get("models") or [])
+                    ]
+                model = settings.LOCAL_MODEL_NAME
+                configured_url = settings.LOCAL_OLLAMA_URL
+            else:
+                base = settings.CLOUD_API_BASE_URL.rstrip("/")
+                url = base if base.endswith("/models") else f"{base}/models"
+                if not settings.CLOUD_API_KEY.strip():
+                    raise RuntimeError(
+                        "CLOUD_API_KEY đang trống nhưng LLM_PROVIDER=openai_compatible."
+                    )
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    res = await client.get(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {settings.CLOUD_API_KEY}"
+                        },
+                    )
+                    res.raise_for_status()
+                    payload = res.json()
+                models = [
+                    str(item.get("id") or "")
+                    for item in (payload.get("data") or [])
+                ]
+                model = settings.CLOUD_MODEL_NAME
+                configured_url = settings.CLOUD_API_BASE_URL
+
             latency_ms = round((time.time() - start_time) * 1000, 2)
+            model_present = model in models
             return {
-                "status": "success",
+                "status": "success" if model_present else "error",
                 "target": "llm",
                 "latency_ms": latency_ms,
-                "provider": settings.LLM_PROVIDER,
-                "configured_url": settings.CLOUD_API_BASE_URL if settings.LLM_PROVIDER == "openai_compatible" else settings.LOCAL_OLLAMA_URL,
-                "model": settings.CLOUD_MODEL_NAME if settings.LLM_PROVIDER == "openai_compatible" else settings.LOCAL_MODEL_NAME,
+                "provider": provider,
+                "configured_url": configured_url,
+                "model": model,
+                "model_present": model_present,
+                "available_models": models[:20],
+                **(
+                    {}
+                    if model_present
+                    else {"error": f"Mô hình {model!r} không có trong danh sách khả dụng."}
+                ),
             }
         except Exception as e:
             return {"status": "error", "target": "llm", "error": str(e)}
 
     elif target == "scraper":
+        playwright = None
+        browser = None
         try:
+            from playwright.async_api import async_playwright
+
+            playwright = await async_playwright().start()
+            browser = await playwright.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
+            version = browser.version
             latency_ms = round((time.time() - start_time) * 1000, 2)
             return {
                 "status": "success",
                 "target": "scraper",
                 "latency_ms": latency_ms,
-                "message": "Playwright Chromium Headless crawler sẵn sàng hoạt động.",
+                "browser_version": version,
+                "message": "Playwright Chromium headless đã khởi chạy thành công.",
             }
         except Exception as e:
             return {"status": "error", "target": "scraper", "error": str(e)}
+        finally:
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+            if playwright is not None:
+                try:
+                    await playwright.stop()
+                except Exception:
+                    pass
 
     raise HTTPException(status_code=400, detail=f"Mục tiêu test không hợp lệ: {req.target}")
 
 
-@router.get("/error-logs")
+@router.get("/error-logs", dependencies=[Depends(verify_admin)])
 async def get_error_and_audit_logs():
     """Xem danh sách các bản ghi audit và trạng thái cách ly."""
     async with async_session_factory() as session:
-        statement = select(CachePurgeAuditRow).order_by(CachePurgeAuditRow.purged_at.desc()).limit(20)
+        statement = (
+            select(CachePurgeAuditRow)
+            .order_by(CachePurgeAuditRow.requested_at.desc())
+            .limit(20)
+        )
         result = await session.execute(statement)
         audits = list(result.scalars().all())
 
     return {
         "recent_purges": [
             {
+                "audit_id": a.audit_id,
                 "run_id": a.run_id,
-                "verified_count": a.verified_count,
+                "dry_run": a.dry_run,
+                "entries_verified": a.entries_verified,
+                "entries_removed": a.entries_removed,
                 "outcome": a.outcome,
-                "purged_at": a.purged_at.isoformat() if a.purged_at else "",
+                "requested_at": a.requested_at.isoformat() if a.requested_at else "",
+                "completed_at": a.completed_at.isoformat() if a.completed_at else "",
+                "error_redacted": a.error_redacted,
             }
             for a in audits
         ],
-        "system_status": "All components operating normally",
+        "system_status": "ok",
     }
 
 
 # =====================================================================
 # 5. Trigger Scraper (Giữ nguyên tương thích)
 # =====================================================================
-@router.post("/trigger-scraper")
+@router.post("/trigger-scraper", dependencies=[Depends(verify_admin)])
 async def trigger_manual_crawl(background_tasks: BackgroundTasks):
     """Kích hoạt bot Playwright cào dữ liệu chạy ngầm trong BackgroundTasks"""
     background_tasks.add_task(scraper_orchestrator.run_daily_pipeline)

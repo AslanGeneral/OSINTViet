@@ -232,6 +232,7 @@ def branch_metrics(
     alpha: float = 0.99,
 ) -> Dict[str, Any]:
     gdp_idx = calib.core_index.get("GDP_YOY", 0)
+    cpi_idx = calib.core_index.get("CPI_YOY", 1)
     fx_idx = calib.core_index.get("FX_DEPREC", 2)
     ib_idx = calib.core_index.get("IB_RATE", 3)
     npl_idx = calib.core_index.get("NPL_RATIO", 5)
@@ -260,6 +261,12 @@ def branch_metrics(
             max(0.0, initial_reserves - terminal_reserves), 6
         ),
         "interbank_peak_p95_pct": round(float(peak_95), 6),
+        "interbank_mean_pct": round(
+            float(np.dot(weights, np.mean(y[:, :, ib_idx], axis=1))), 6
+        ),
+        "cpi_yoy_mean_pct": round(
+            float(np.dot(weights, np.mean(y[:, :, cpi_idx], axis=1))), 6
+        ),
         "npl_breach_probability": round(float(breach), 6),
         "npl_terminal_mean_pct": round(
             float(np.dot(weights, y[:, -1, npl_idx])), 6

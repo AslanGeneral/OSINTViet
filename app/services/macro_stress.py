@@ -40,9 +40,9 @@ PANEL_SERIES: List[Dict[str, Any]] = [
     {"code": "IB_RATE", "name_vi": "Lãi suất cho vay (năm, %)", "unit": "%", "source": "FR.INR.LEND", "transform": "direct"},
     {"code": "FX_RESERVES", "name_vi": "Dự trữ ngoại hối (tỷ USD)", "unit": "tỷ USD", "source": "FI.RES.TOTL.CD", "transform": "divide_1e9"},
     {"code": "NPL_RATIO", "name_vi": "Tỷ lệ nợ xấu (% tổng dư nợ)", "unit": "%", "source": "FB.AST.NPER.ZS", "transform": "direct"},
-    {"code": "CREDIT_GROWTH", "name_vi": "Tăng trưởng tín dụng nội địa cho khu vực tư nhân (%)", "unit": "%", "source": "FS.AST.PRVT.GD.ZS", "transform": "pct_change"},
+    {"code": "CREDIT_GROWTH", "name_vi": "Tăng trưởng tín dụng nội địa cho khu vực tư nhân (%)", "unit": "%", "source": "FS.AST.PRVT.GD.ZS", "transform": "credit_growth"},
     {"code": "CURRENT_ACCOUNT", "name_vi": "Cán cân vãng lai (tỷ USD)", "unit": "tỷ USD", "source": "BN.CAB.XOKA.CD", "transform": "divide_1e9"},
-    {"code": "FINANCIAL_ACCOUNT", "name_vi": "Cán cân tài chính (tỷ USD)", "unit": "tỷ USD", "source": "BN.FIN.TOTL.CD", "transform": "divide_1e9"},
+    {"code": "FINANCIAL_ACCOUNT", "name_vi": "Cán cân tài chính ròng (tỷ USD, dòng vào ròng)", "unit": "tỷ USD", "source": "BN.FIN.TOTL.CD", "transform": "negate_divide_1e9"},
     {"code": "GDP_PCAP_GROWTH", "name_vi": "Tăng trưởng GDP bình quân đầu người (%)", "unit": "%", "source": "NY.GDP.PCAP.KD.ZG", "transform": "direct"},
     {"code": "GDP_DEFLATOR", "name_vi": "Giảm phát GDP (%)", "unit": "%", "source": "NY.GDP.DEFL.KD.ZG", "transform": "direct"},
     {"code": "INVESTMENT_GDP", "name_vi": "Tổng tích lũy tài sản/GDP (%)", "unit": "% GDP", "source": "NE.GDI.TOTL.ZS", "transform": "direct"},
@@ -170,14 +170,42 @@ def _transform_value(
     transform: str,
     year: int,
     source_values: Dict[int, float],
+    panel_sources: Optional[Dict[str, Dict[int, float]]] = None,
 ) -> Optional[float]:
     current = source_values.get(year)
+    if transform == "credit_growth":
+        # FS.AST.PRVT.GD.ZS is a credit/GDP ratio, so its own percent change
+        # is not credit growth.  Multiply by nominal GDP (current USD) to
+        # recover the nominal credit stock before computing the growth rate.
+        previous_ratio = source_values.get(year - 1)
+        gdp_values = (panel_sources or {}).get("NY.GDP.MKTP.CD", {})
+        gdp_current = gdp_values.get(year)
+        gdp_previous = gdp_values.get(year - 1)
+        if (
+            current is None
+            or previous_ratio is None
+            or gdp_current is None
+            or gdp_previous is None
+            or previous_ratio <= 0.0
+            or gdp_previous <= 0.0
+        ):
+            return None
+        credit_current = float(current) * float(gdp_current)
+        credit_previous = float(previous_ratio) * float(gdp_previous)
+        if abs(credit_previous) < 1e-12:
+            return None
+        return (credit_current / credit_previous - 1.0) * 100.0
     if current is None:
         return None
     if transform == "direct":
         return float(current)
     if transform == "divide_1e9":
         return float(current) / 1e9
+    if transform == "negate_divide_1e9":
+        # BN.FIN.TOTL.CD is reported with the outflow-negative balance-of-
+        # payments convention.  The SFC identity uses net inflows, so the
+        # sign must be flipped before the engine sees the panel.
+        return -float(current) / 1e9
     if transform == "pct_change":
         previous = source_values.get(year - 1)
         if previous is None or abs(previous) < 1e-12:
@@ -216,14 +244,11 @@ async def fetch_world_bank_panel(
         source_rows[source] = rows
         source_urls[source] = url
         source_status[source] = {"status": status, "detail": detail, "n_obs": len(rows)}
-    if failures:
-        # A live run must not silently degrade to a synthetic panel.  Missing
-        # indicators are only tolerated if at least 30 of 36 real columns are
-        # available; the calibrator still records missing cells.
-        if len(source_rows) < 30:
-            raise RuntimeError(
-                "World Bank panel incomplete: " + " | ".join(failures[:8])
-            )
+    # A live run must not silently degrade to a synthetic panel.  The 36-column
+    # contract is consumed by name (the first nine series are mandatory), so the
+    # only consistent rule is: every column must have at least one observation.
+    # A source-level count cannot express this because one source can feed more
+    # than one column.  The per-column check below is authoritative.
 
     source_maps = {
         source: _year_map(rows) for source, rows in source_rows.items()
@@ -237,6 +262,7 @@ async def fetch_world_bank_panel(
                 spec["transform"],
                 year,
                 source_maps.get(spec["source"], {}),
+                panel_sources=source_maps,
             )
             row.append(value)
             if value is None:
@@ -244,14 +270,21 @@ async def fetch_world_bank_panel(
         values.append(row)
 
     # Ensure every column has at least one observed value.  If a source failed
-    # completely, retain the 36-column contract and mark it missing rather than
-    # inventing a value; the engine will reject all-missing columns explicitly.
-    for column, spec in enumerate(PANEL_SERIES):
-        if all(row[column] is None for row in values):
-            raise RuntimeError(
-                f"panel column {spec['code']} has no observations "
-                f"(source {spec['source']}); refusing to synthesize it"
-            )
+    # completely, refuse the panel rather than inventing a value or silently
+    # dropping a column from the 36-series contract.
+    missing_series = [
+        spec["code"]
+        for column, spec in enumerate(PANEL_SERIES)
+        if all(row[column] is None for row in values)
+    ]
+    if missing_series:
+        detail = (
+            "World Bank panel is missing required series: "
+            + ", ".join(missing_series)
+        )
+        if failures:
+            detail += " | source failures: " + " | ".join(failures[:8])
+        raise RuntimeError(detail)
 
     panel = SeriesPanel(
         series_codes=[spec["code"] for spec in PANEL_SERIES],

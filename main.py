@@ -52,27 +52,39 @@ def serve_mcp(host: str, port: int):
     uvicorn.run(mcp_app, host=host, port=port)
 
 
+_PIPELINE_V2_FLAGS = frozenset(
+    {
+        "--mode",
+        "--context-file",
+        "--household-file",
+        "--allow-dual",
+        "--skip-orchestrator",
+        "--byok-stdin",
+        "--live",
+        "--dry-run",
+    }
+)
+
+
+def _is_pipeline_v2_invocation(argv: list[str]) -> bool:
+    """Detect v2 flags in both ``--mode macro`` and ``--mode=macro`` form."""
+    if not argv:
+        return False
+    if argv[0] in {"quarantine-list", "quarantine-delete"}:
+        return True
+    for argument in argv:
+        flag = argument.split("=", 1)[0]
+        if flag in _PIPELINE_V2_FLAGS:
+            return True
+    return False
+
+
 def main():
     argv = sys.argv[1:]
     # New pipeline flags are dispatched before the legacy orchestrator CLI so
     # ``main.py --mode ...`` is one entry point and the old commands remain
     # byte-for-byte compatible.
-    if argv and (
-        argv[0] in {"quarantine-list", "quarantine-delete"}
-        or any(
-            flag in argv
-            for flag in (
-                "--mode",
-                "--context-file",
-                "--household-file",
-                "--allow-dual",
-                "--skip-orchestrator",
-                "--byok-stdin",
-                "--live",
-                "--dry-run",
-            )
-        )
-    ):
+    if _is_pipeline_v2_invocation(argv):
         from app.pipeline_v2.cli import main as pipeline_main
 
         raise SystemExit(pipeline_main(argv))

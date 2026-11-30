@@ -32,7 +32,7 @@ ProximityPair = Tuple[int, int, float]
 _ALLOWED_INPUT_TYPES = frozenset({"search_document", "search_query"})
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?;])\s+|\n+")
 _NUMERICAL_UNIT_RE = re.compile(
-    r"(?<!\d)(\d+(?:[\.,]\d+)?)\s*(nghìn\s+tỷ|tỷ|%|USD|VND)",
+    r"(?<!\d)(\d+(?:[.,]\d+)*)\s*(nghìn\s+tỷ|tỷ|%|USD|VND)",
     re.IGNORECASE,
 )
 _UNIT_KEY_BY_SURFACE = {
@@ -49,6 +49,50 @@ _UNIT_LABEL_VI = {
     "usd": "USD",
     "vnd": "VND",
 }
+
+
+def parse_localized_number(raw: str) -> float:
+    """Parse a Vietnamese/English number without silently rescaling it.
+
+    Vietnamese financial text uses ``.`` as the thousands separator and ``,``
+    as the decimal separator (``1.200,5 tỷ``).  English text does the reverse
+    (``1,200.5``).  A single separator followed by exactly three digits is
+    treated as a thousands group unless the integer part is a bare zero
+    (``0.125`` stays decimal).  Percentages keep short decimal tails
+    (``3.5%``), so a three-digit tail after a dot is still treated as a
+    thousands group.
+    """
+    value = str(raw).strip().replace(" ", "")
+    if not value:
+        raise ValueError("empty number")
+    if "," in value and "." in value:
+        decimal_sep = "," if value.rfind(",") > value.rfind(".") else "."
+        thousands_sep = "." if decimal_sep == "," else ","
+        normalized = value.replace(thousands_sep, "").replace(
+            decimal_sep, "."
+        )
+        return float(normalized)
+    if "," in value:
+        parts = value.split(",")
+        if len(parts) > 2 or (
+            len(parts) == 2
+            and len(parts[1]) == 3
+            and parts[0] not in {"", "0"}
+        ):
+            return float("".join(parts))
+        return float(value.replace(",", "."))
+    if "." in value:
+        parts = value.split(".")
+        if len(parts) > 2:
+            return float("".join(parts))
+        if (
+            len(parts) == 2
+            and len(parts[1]) == 3
+            and parts[0] not in {"", "0"}
+        ):
+            return float("".join(parts))
+        return float(value)
+    return float(value)
 
 
 class EmbeddingFilterEngine:
@@ -101,6 +145,7 @@ class EmbeddingFilterEngine:
             collection_name or settings.CHROMA_COLLECTION_NAME
         )
         self._collection: Any = None
+        self._collection_space: Optional[str] = None
         self.persist_to_db = persist_to_db
         self._db_ready = False
         self._last_provider_error: Optional[str] = None
@@ -111,6 +156,7 @@ class EmbeddingFilterEngine:
         self._domain_statement: Optional[str] = None
         self._pos_anchor_vec: Optional[Vector] = None
         self._neg_anchor_vec: Optional[Vector] = None
+        self._anchor_space: Optional[str] = None
         self._anchor_lock = asyncio.Lock()
 
         configured_domain = settings.EMBEDDING_DOMAIN_STATEMENT.strip()
@@ -130,17 +176,42 @@ class EmbeddingFilterEngine:
         return self._configured_provider
 
     @property
+    def embedding_space(self) -> str:
+        """Identity of the vector space: provider plus concrete model."""
+        model = (
+            self.cohere_model
+            if self.provider == "cohere"
+            else self.ollama_model
+        )
+        return f"{self.provider}:{model}"
+
+    @property
+    def active_collection_name(self) -> str:
+        """One Chroma collection per provider/model space.
+
+        Cosine distances between vectors from different providers are
+        meaningless, so the engine never mixes them in one collection.  The
+        suffix is a short digest to stay inside Chroma's name constraints.
+        """
+        digest = hashlib.sha256(
+            self.embedding_space.encode("utf-8")
+        ).hexdigest()[:10]
+        return f"{self._collection_name}__{digest}"
+
+    @property
     def collection(self) -> Any:
-        """Lazily open the persistent ChromaDB collection."""
-        if self._collection is None:
+        """Lazily open the ChromaDB collection for the active vector space."""
+        space = self.embedding_space
+        if self._collection is None or self._collection_space != space:
             if self._chroma_client is None:
                 self._chroma_client = chromadb.PersistentClient(
                     path=settings.CHROMA_PERSIST_DIR
                 )
             self._collection = self._chroma_client.get_or_create_collection(
-                name=self._collection_name,
+                name=self.active_collection_name,
                 metadata={"hnsw:space": "cosine"},
             )
+            self._collection_space = space
         return self._collection
 
     def provider_status(self) -> Dict[str, Any]:
@@ -150,6 +221,8 @@ class EmbeddingFilterEngine:
             "active_provider": self.provider,
             "cohere_model": self.cohere_model,
             "ollama_model": self.ollama_model,
+            "embedding_space": self.embedding_space,
+            "collection_name": self.active_collection_name,
             "mrl_dim": self.mrl_dim,
             "last_provider_error": self._last_provider_error,
             "last_search_error": self._last_search_error,
@@ -361,11 +434,26 @@ class EmbeddingFilterEngine:
         await self._ensure_anchors()
 
     async def _ensure_anchors(self) -> None:
-        if self._pos_anchor_vec is not None and self._neg_anchor_vec is not None:
+        space = self.embedding_space
+        if (
+            self._pos_anchor_vec is not None
+            and self._neg_anchor_vec is not None
+            and self._anchor_space == space
+        ):
             return
         async with self._anchor_lock:
-            if self._pos_anchor_vec is not None and self._neg_anchor_vec is not None:
+            space = self.embedding_space
+            if (
+                self._pos_anchor_vec is not None
+                and self._neg_anchor_vec is not None
+                and self._anchor_space == space
+            ):
                 return
+            # Anchors embedded by another provider/model belong to a different
+            # vector space and must never be compared with current documents.
+            self._pos_anchor_vec = None
+            self._neg_anchor_vec = None
+            self._anchor_space = None
             vectors = await self.get_embeddings_batch(
                 [self.pos_anchor_text, self.neg_anchor_text],
                 input_type="search_query",
@@ -377,6 +465,7 @@ class EmbeddingFilterEngine:
             ):
                 self._pos_anchor_vec = vectors[0]
                 self._neg_anchor_vec = vectors[1]
+                self._anchor_space = self.embedding_space
 
     def _contrastive_score(self, document_vector: Vector) -> float:
         if self._pos_anchor_vec is None or self._neg_anchor_vec is None:
@@ -658,6 +747,8 @@ class EmbeddingFilterEngine:
         article_id: str,
         text: str,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        persist_to_db: Optional[bool] = None,
     ) -> bool:
         """Index one article directly, preserving the legacy scraper API."""
         article_id = str(article_id).strip()
@@ -688,7 +779,8 @@ class EmbeddingFilterEngine:
             self._last_search_error = f"Chroma upsert: {exc}"
             print(f"[Embedding] Không ghi được ChromaDB: {exc}")
 
-        if self.persist_to_db:
+        should_persist = self.persist_to_db if persist_to_db is None else bool(persist_to_db)
+        if should_persist:
             await self._persist_articles(
                 [
                     {
@@ -710,6 +802,20 @@ class EmbeddingFilterEngine:
             )
         return indexed
 
+    def delete_articles(self, article_ids: Optional[Sequence[str]] = None) -> None:
+        """Remove one or more articles (or all) from the active ChromaDB collection."""
+        try:
+            ids = [str(aid).strip() for aid in (article_ids or []) if str(aid).strip()]
+            if ids:
+                self.collection.delete(ids=ids)
+            elif article_ids is None:
+                existing = self.collection.get(include=[])
+                all_ids = existing.get("ids") or []
+                if all_ids:
+                    self.collection.delete(ids=all_ids)
+        except Exception as exc:
+            print(f"[Embedding] Không xóa được khỏi ChromaDB: {exc}")
+
     # ------------------------------------------------------------------
     # Algorithm 4: numerical divergence
     # ------------------------------------------------------------------
@@ -720,13 +826,13 @@ class EmbeddingFilterEngine:
         unit_values: Dict[str, List[float]] = {}
         for document in docs:
             for match in _NUMERICAL_UNIT_RE.finditer(document):
-                raw_value = match.group(1).replace(",", ".")
+                raw_value = match.group(1)
                 raw_unit = re.sub(r"\s+", " ", match.group(2)).strip().lower()
                 unit = _UNIT_KEY_BY_SURFACE.get(raw_unit)
                 if unit is None:
                     continue
                 try:
-                    value = float(raw_value)
+                    value = parse_localized_number(raw_value)
                 except ValueError:
                     continue
                 unit_values.setdefault(unit, []).append(value)

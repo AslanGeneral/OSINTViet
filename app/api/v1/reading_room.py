@@ -110,7 +110,11 @@ async def translate_macro_to_micro(req: ArticleAnalyzeRequest):
         f"Analyze the following economic report/article:\n"
         f"--- START ARTICLE ---\n{req.raw_article_text}\n--- END ARTICLE ---\n"
         f"Explain this directly to a Vietnamese middle schooler and relate each macro variable "
-        f"to concrete household expenses (food, gasoline, school tuition, debt)."
+        f"to concrete household expenses (food, gasoline, school tuition, debt).\n"
+        f"LANGUAGE REQUIREMENT: Keep all JSON keys in English exactly matching the schema, "
+        f"but write ALL text values (article_title, original_macro_thesis, layman_summary, "
+        f"micro_impacts[].category, micro_impacts[].layman_explanation, and recommended_actions) "
+        f"strictly in clear, natural Vietnamese (tiếng Việt)."
     )
 
     try:

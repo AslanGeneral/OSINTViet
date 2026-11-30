@@ -26,14 +26,16 @@ export interface MacroBreakdownResponse {
   confidence_score: number;
 }
 
+export type DataSource = 'live' | 'cache' | 'unavailable';
+
 export interface StockIndex {
   symbol: string;
   name: string;
   value: number;
-  change: number;
-  pct_change: number;
-  high: number;
-  low: number;
+  change: number | null;
+  pct_change: number | null;
+  high: number | null;
+  low: number | null;
   trend: 'up' | 'down' | 'flat';
 }
 
@@ -42,7 +44,7 @@ export interface EconomicIndicator {
   code: string;
   value: number;
   unit: string;
-  previous: number;
+  previous: number | null;
   frequency: string;
   date: string;
   trend: 'up' | 'down' | 'flat';
@@ -57,7 +59,10 @@ export interface ParametersData {
   source: string;
   orchestrated: boolean;
   engine: string;
+  data_source: DataSource;
+  error?: string;
   last_updated: string;
+  fetched_at?: string;
 }
 
 export interface HouseholdProfile {
@@ -68,8 +73,20 @@ export interface HouseholdProfile {
   n_children?: number;
   liquid_assets_million_vnd?: number;
   illiquid_assets_million_vnd?: number;
+  debt_balance_million_vnd?: number;
   monthly_debt_service_million_vnd?: number;
+  fx_assets_million_vnd?: number;
+  fx_liabilities_million_vnd?: number;
   crra_rho?: number;
+  equity_risk_premium?: number;
+  return_variance?: number;
+  psi_perm_pass?: number;
+  phi_trans_pass?: number;
+  beta_perm_macro?: number[];
+  beta_trans_macro?: number[];
+  equiv_method?: 'oecd_modified' | 'oecd_sqrt' | 'bls_ses';
+  poverty_line_z_monthly_million_vnd?: number;
+  notes?: string;
 }
 
 export interface PersonalContext {
@@ -95,29 +112,103 @@ export interface PipelineRunRequest {
   model?: string;
 }
 
+export type EffectiveMode = 'macro' | 'micro' | 'dual';
+export type PipelineStatus = 'ok' | 'ok_with_warnings' | 'failed';
+export type MagnitudeStatus = 'computed' | 'sourced' | 'not_estimated';
+
+export interface MacroClaim {
+  text: string;
+  support: string[];
+  [key: string]: unknown;
+}
+
+export interface MacroResult {
+  run_id: string;
+  summary: string;
+  claims: MacroClaim[];
+  warnings: string[];
+  [key: string]: unknown;
+}
+
+export interface MicroTransmissionChain {
+  channel: string;
+  direction: 'positive' | 'negative' | 'ambiguous' | 'none';
+  mechanism: string;
+  magnitude_status: MagnitudeStatus;
+  magnitude_value?: string | null;
+  source_or_formula?: string | null;
+  [key: string]: unknown;
+}
+
+export interface MicroResult {
+  run_id: string;
+  upstream_macro_used: boolean;
+  transmission_chains: MicroTransmissionChain[];
+  assumptions: string[];
+  what_would_change_this: string[];
+  warnings: string[];
+  [key: string]: unknown;
+}
+
+export interface RevalidationCheck {
+  name: 'grounding' | 'consistency' | 'completeness' | 'mode_integrity';
+  passed: boolean;
+  failed_items: string[];
+  method: string;
+  [key: string]: unknown;
+}
+
+export interface PurgeReport {
+  attempted: boolean;
+  committed: boolean;
+  entries_removed: number;
+  dry_run: boolean;
+  outcome: string;
+  audit_id?: string | null;
+  [key: string]: unknown;
+}
+
+export interface RevalidationReport {
+  run_id: string;
+  passed: boolean;
+  checks: RevalidationCheck[];
+  purge?: PurgeReport | null;
+  warnings: string[];
+  [key: string]: unknown;
+}
+
+export interface StructuredError {
+  error: true;
+  code: string;
+  message: string;
+  suggestion: string;
+  [key: string]: unknown;
+}
+
+export interface ClassifierResult {
+  run_id: string;
+  label: 'macro' | 'micro' | 'mixed';
+  topic_tags: string[];
+  confidence: number;
+  rationale: string;
+  routing_recommendation?: EffectiveMode | null;
+  [key: string]: unknown;
+}
+
 export interface PipelineOutput {
-  run_id?: string;
-  mode?: string;
-  macro?: {
-    thesis_summary?: string;
-    headline_metrics?: Record<string, any>;
-    claims?: Array<{ claim: string; support: string }>;
-  };
-  micro?: {
-    coli_index?: number;
-    compensating_variation_million_vnd?: number;
-    buffer_stock_adequacy_months?: number;
-    debt_service_ratio?: number;
-    channels?: Record<string, any>;
-  };
-  revalidation?: {
-    grounding_passed?: boolean;
-    consistency_passed?: boolean;
-    completeness_passed?: boolean;
-    mode_integrity_passed?: boolean;
-  };
-  audit_signature?: string;
-  timestamp?: string;
+  run_id: string;
+  mode_used: EffectiveMode;
+  status: PipelineStatus;
+  macro?: MacroResult | null;
+  micro?: MicroResult | null;
+  validation?: RevalidationReport | null;
+  warnings: string[];
+  error?: StructuredError | null;
+  classifier?: ClassifierResult | null;
+  orchestration?: Record<string, unknown> | null;
+  artifacts: Record<string, string>;
+  started_at: string;
+  finished_at?: string | null;
 }
 
 export interface SiteConfig {
@@ -148,6 +239,9 @@ export interface SystemStats {
     cloud_openai: string;
     cohere: string;
     admin_passcode: string;
+    unified_api?: string;
+    unified_enabled?: boolean;
+    unified_provider?: string;
   };
   llm_engine: {
     provider: string;

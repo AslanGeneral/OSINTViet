@@ -12,6 +12,7 @@ from fastapi.templating import Jinja2Templates
 from app.core.config import settings
 from app.core.database import engine as database_engine, init_db
 from app.plugins import load_plugins
+from app.scrapers.tradingeconomics_scraper import trading_economics_scraper
 from app.services.embedding_engine import embedding_engine
 from app.services.llm_engine import apply_unified_api_config
 
@@ -31,6 +32,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await init_db()
     print("[*] Database initialized. Ready to rock.")
     yield
+    await trading_economics_scraper.close()
     await embedding_engine.close()
     await database_engine.dispose()
     print("[*] Server shutting down...")

@@ -153,6 +153,8 @@ class BranchMetrics(BaseModel):
     fx_deprec_var_pct: float = 0.0
     fx_reserves_drain_billion_usd: float = 0.0
     interbank_peak_p95_pct: float = 0.0
+    interbank_mean_pct: Optional[float] = None
+    cpi_yoy_mean_pct: Optional[float] = None
     npl_breach_probability: float = 0.0
     npl_terminal_mean_pct: float = 0.0
     valid_particle_count: int = 0
@@ -203,6 +205,8 @@ class MacroStressArtifact(BaseModel):
     gatekeeper: Dict[str, Any] = Field(default_factory=dict)
     tail_risk: List[TailRiskRow] = Field(default_factory=list)
     wasserstein: Dict[str, Any] = Field(default_factory=dict)
+    optimal_policy_u: Optional[List[float]] = None
+    pi_stress_regime2: Optional[float] = None
     gfevd: List[GFEVDEdge] = Field(default_factory=list)
     gfevd_matrix: List[List[float]] = Field(default_factory=list)
     structural_satellites: Dict[str, Any] = Field(default_factory=dict)

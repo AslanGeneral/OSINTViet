@@ -158,6 +158,12 @@ def test_engine_and_micro() -> None:
         assert artifact.micro_downscaling["enabled"] is True
         assert artifact.micro_downscaling["n_firms"] == 32
         assert artifact.micro_downscaling["zero_copy"]["raw_columns_zero_copy"] is True
+        # Phase 4: the micro bridge consumes the actual policy vector and the
+        # active-branch stress probability instead of zero placeholders.
+        assert artifact.optimal_policy_u is not None
+        assert len(artifact.optimal_policy_u) == 3
+        assert artifact.pi_stress_regime2 is not None
+        assert 0.0 <= artifact.pi_stress_regime2 <= 1.0
         output = Path(artifact.micro_downscaling["output_arrow_uri"])
         assert output.exists() and output.stat().st_size > 0
 

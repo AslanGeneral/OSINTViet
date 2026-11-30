@@ -26,8 +26,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _load_artifact() -> MacroStressArtifact | None:
-    path = os.getenv("MACRO_STRESS_ARTIFACT_PATH", "").strip()
+def _load_artifact(
+    artifact_path: str | None = None,
+) -> MacroStressArtifact | None:
+    path = str(
+        artifact_path or os.getenv("MACRO_STRESS_ARTIFACT_PATH", "")
+    ).strip()
     if not path:
         return None
     file_path = Path(path)
@@ -43,8 +47,14 @@ def _load_artifact() -> MacroStressArtifact | None:
     return artifact
 
 
-def _record_invocation(evidence: Dict[str, Any], parameters: Dict[str, Any]) -> None:
-    directory = os.getenv("MACRO_STRESS_INVOCATION_DIR", "").strip()
+def _record_invocation(
+    evidence: Dict[str, Any],
+    parameters: Dict[str, Any],
+    invocation_dir: str | None = None,
+) -> None:
+    directory = str(
+        invocation_dir or os.getenv("MACRO_STRESS_INVOCATION_DIR", "")
+    ).strip()
     if not directory:
         return
     target = Path(directory)
@@ -68,12 +78,20 @@ def _record_invocation(evidence: Dict[str, Any], parameters: Dict[str, Any]) -> 
 @hub.register_theory_algo("macro_stress_v57")
 async def macro_stress_v57_theory(
     parameters: Dict[str, Any] | None = None,
+    *,
+    artifact_path: str | None = None,
+    invocation_dir: str | None = None,
     **_: Any,
 ) -> Dict[str, Any]:
-    """Return compact, signed v5.7 evidence for the theoretical critic."""
+    """Return compact, signed v5.7 evidence for the theoretical critic.
+
+    ``artifact_path`` and ``invocation_dir`` are supplied explicitly by the
+    orchestrator.  Environment variables remain only as a standalone-CLI
+    fallback; concurrent runs never mutate them.
+    """
     parameters = parameters or {}
     try:
-        artifact = _load_artifact()
+        artifact = _load_artifact(artifact_path)
     except Exception as exc:
         return {
             "status": "ERROR",
@@ -160,7 +178,7 @@ async def macro_stress_v57_theory(
             "và SHA-256; mọi so sánh passive/active dùng cùng common random numbers."
         ),
     }
-    _record_invocation(evidence, parameters)
+    _record_invocation(evidence, parameters, invocation_dir)
     return evidence
 
 

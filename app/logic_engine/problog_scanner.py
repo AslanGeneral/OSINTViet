@@ -5,14 +5,14 @@
 #   scanner nhận TaskOntologySchema động của phiên (từ SharedBlackboard).
 # - Nạp thêm "Bộ Logic Đối Nghịch Lịch Sử" từ verifier_compiled_memory.json,
 #   lọc theo domain_context_tag (NegativeMemoryCompiler biên dịch).
-# - Chạy ProcessPoolExecutor, timeout = 2.0s.
+# - Chạy trong process riêng, timeout = 2.0s và kill process khi quá hạn.
 # - Queries: viable(H_k), has_conflict(H_k).
 #   Net_Fuzzy_Score = P(viable) * (1 - P(has_conflict))  [DT §6.3.4]
 # ============================================================
 import os
 import re
 import json
-import concurrent.futures
+import multiprocessing
 from typing import Dict, Any, List, Optional
 from problog.program import PrologString
 from problog import get_evaluatable
@@ -45,15 +45,80 @@ def _problog_worker(program_str: str) -> Dict[str, Any]:
         return {"error": str(e), "failed_program": program_str}
 
 
-def _load_compiled_memory(domain_tag: str) -> List[DynamicRuleSpec]:
+def _problog_child(connection, program_str: str) -> None:
+    """Child entry point: evaluate and send the result back once."""
+    try:
+        connection.send(_problog_worker(program_str))
+    except Exception as exc:  # pragma: no cover - defensive IPC guard
+        try:
+            connection.send({"error": f"{type(exc).__name__}: {exc}"})
+        except Exception:
+            pass
+    finally:
+        connection.close()
+
+
+def _run_problog_process(program_str: str, timeout_seconds: float) -> Dict[str, Any]:
+    """Run ProbLog in a killable child process.
+
+    ``ProcessPoolExecutor.future.result(timeout=...)`` cannot stop the worker:
+    the hung process keeps a pool slot forever and later hypotheses queue behind
+    it.  A dedicated process is terminated (SIGKILL) on timeout, so one bad
+    program cannot poison the scanner for the rest of the run.
+    """
+    methods = multiprocessing.get_all_start_methods()
+    context = multiprocessing.get_context(
+        "fork" if "fork" in methods else "spawn"
+    )
+    parent, child = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_problog_child,
+        args=(child, program_str),
+        daemon=True,
+    )
+    try:
+        process.start()
+        child.close()
+        if parent.poll(max(0.0, float(timeout_seconds))):
+            try:
+                result = parent.recv()
+            except EOFError:
+                return {
+                    "error": "ProbLog worker exited without returning a result"
+                }
+            except Exception as exc:
+                return {"error": f"{type(exc).__name__}: {exc}"}
+            process.join(timeout=1.0)
+            return result if isinstance(result, dict) else {
+                "error": "ProbLog worker returned a non-dict result"
+            }
+        return {"timeout": True}
+    finally:
+        try:
+            parent.close()
+        except Exception:
+            pass
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=1.0)
+        try:
+            process.close()
+        except Exception:
+            pass
+
+
+def _load_compiled_memory(
+    domain_tag: str, path: Optional[str] = None
+) -> List[DynamicRuleSpec]:
     """
     Nạp "Bộ Logic Đối Nghịch Lịch Sử" từ verifier_compiled_memory.json,
     lọc theo domain_context_tag == domain_tag [DT §6.3.3 / mục 17].
     """
-    if not os.path.exists(COMPILED_MEMORY_PATH):
+    memory_path = str(path or COMPILED_MEMORY_PATH).strip()
+    if not memory_path or not os.path.exists(memory_path):
         return []
     try:
-        with open(COMPILED_MEMORY_PATH, "r", encoding="utf-8") as f:
+        with open(memory_path, "r", encoding="utf-8") as f:
             store = json.load(f)
         rules: List[DynamicRuleSpec] = []
         for entry in store.get(domain_tag, []):
@@ -74,13 +139,18 @@ def _load_compiled_memory(domain_tag: str) -> List[DynamicRuleSpec]:
 
 class DynamicProbLogScanner:
     def __init__(self, max_cpu_workers: int = 2):
-        self.executor = concurrent.futures.ProcessPoolExecutor(max_workers=max_cpu_workers)
+        # Kept for API compatibility with older callers.  Each scan now uses a
+        # dedicated killable process instead of a shared ProcessPoolExecutor.
+        self.max_cpu_workers = max(1, int(max_cpu_workers))
 
     def scan_hypothesis_dynamic(
         self,
         hypothesis_id: str,
         extracted_facts: Dict[str, float],
         ontology: TaskOntologySchema,
+        *,
+        compiled_memory_path: Optional[str] = None,
+        timeout_seconds: float = 2.0,
     ) -> Dict[str, Any]:
         """
         [DT §6.3 / mục 17] Scanner với tập luật động:
@@ -118,16 +188,38 @@ class DynamicProbLogScanner:
             prolog_lines.append(f"{score}::{pred}({safe_hyp_id}).")
 
         # 3. Khai báo các luật khả thi (viability rules) — tập động cho bài toán
+        viable_clause_count = 0
         for idx, rule in enumerate(ontology.positive_rules):
             conds = ", ".join([f"{sanitize_prolog_atom(c)}({safe_hyp_id})" for c in rule.conditions])
             if not conds:
                 continue
             prolog_lines.append(f"{rule.weight}::viable_clause_{idx}({safe_hyp_id}) :- {conds}.")
             prolog_lines.append(f"viable({safe_hyp_id}) :- viable_clause_{idx}({safe_hyp_id}).")
+            viable_clause_count += 1
+
+        # Fail closed: an ontology without a usable viability rule cannot
+        # prove a hypothesis viable.  Running ProbLog anyway would return a
+        # missing query and a misleading zero score.
+        if viable_clause_count == 0:
+            return {
+                "hypothesis_id": safe_hyp_id,
+                "status": "REJECTED",
+                "error": (
+                    "Ontology không có positive rule khả dụng; không thể chứng "
+                    "minh viable(H)."
+                ),
+                "net_fuzzy_score": 0.0,
+                "viability_score": 0.0,
+                "conflict_penalty": 0.0,
+                "conflict_trace": [],
+                "domain_tag": ontology.domain_tag,
+            }
 
         # 4. Khai báo các luật mâu thuẫn (conflict rules — tập động)
         #    + luật phạt lịch sử (compiled memory cùng domain_tag)
-        conflict_rules = list(ontology.conflict_rules) + _load_compiled_memory(ontology.domain_tag)
+        conflict_rules = list(ontology.conflict_rules) + _load_compiled_memory(
+            ontology.domain_tag, compiled_memory_path
+        )
         conflict_queries: List[tuple] = []
         for idx, c_rule in enumerate(conflict_rules):
             conds = ", ".join([f"{sanitize_prolog_atom(c)}({safe_hyp_id})" for c in c_rule.conditions])
@@ -149,17 +241,21 @@ class DynamicProbLogScanner:
 
         program_str = "\n".join(prolog_lines)
 
-        # 6. Chạy suy diễn qua một Process riêng, timeout 2.0s [mục 17]
-        future = self.executor.submit(_problog_worker, program_str)
-        try:
-            raw_scores = future.result(timeout=2.0)
-        except concurrent.futures.TimeoutError:
+        # 6. Chạy suy diễn qua process riêng và kill nếu quá hạn [mục 17]
+        raw_scores = _run_problog_process(program_str, timeout_seconds)
+        if raw_scores.get("timeout"):
             return {
                 "hypothesis_id": safe_hyp_id,
                 "status": "TIMEOUT",
-                "error": "ProbLog suy diễn vượt quá 2.0s!",
+                "error": (
+                    "ProbLog suy diễn vượt quá "
+                    f"{float(timeout_seconds):.1f}s và đã bị kill!"
+                ),
                 "net_fuzzy_score": 0.0,
+                "viability_score": 0.0,
+                "conflict_penalty": 0.0,
                 "conflict_trace": [],
+                "domain_tag": ontology.domain_tag,
             }
 
         if "error" in raw_scores:
@@ -168,7 +264,10 @@ class DynamicProbLogScanner:
                 "status": "SYNTAX_ERROR",
                 "error": raw_scores["error"],
                 "net_fuzzy_score": 0.0,
+                "viability_score": 0.0,
+                "conflict_penalty": 0.0,
                 "conflict_trace": [],
+                "domain_tag": ontology.domain_tag,
             }
 
         # 7. Tính Net_Fuzzy_Score = P(viable) * (1 - P(has_conflict)) [DT §6.3.4]
@@ -235,7 +334,8 @@ class DynamicProbLogScanner:
         return self.scan_hypothesis_dynamic(hypothesis_id, clamped, ontology)
 
     def close(self):
-        self.executor.shutdown(wait=False)
+        """No persistent executor remains to shut down."""
+        return None
 
 
 problog_scanner = DynamicProbLogScanner()

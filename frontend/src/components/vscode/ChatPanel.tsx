@@ -111,14 +111,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     if (e) e.preventDefault();
     if (!query.trim()) return;
 
-    // Normalize budget shares to sum to 1.0
+    // Normalize budget shares so the four values always sum to exactly 1.0.
     const totalShares = foodShare + energyShare + eduShare + otherShare;
-    const normShares: [number, number, number, number] = [
-      Number((foodShare / totalShares).toFixed(2)),
-      Number((energyShare / totalShares).toFixed(2)),
-      Number((eduShare / totalShares).toFixed(2)),
-      Number((1 - (foodShare + energyShare + eduShare) / totalShares).toFixed(2)),
-    ];
+    let normShares: [number, number, number, number];
+    if (!Number.isFinite(totalShares) || totalShares <= 0) {
+      normShares = [0.25, 0.25, 0.25, 0.25];
+    } else {
+      const s0 = Number((foodShare / totalShares).toFixed(2));
+      const s1 = Number((energyShare / totalShares).toFixed(2));
+      const s2 = Number((eduShare / totalShares).toFixed(2));
+      const s3 = Number(Math.max(0, 1 - (s0 + s1 + s2)).toFixed(2));
+      normShares = [s0, s1, s2, s3];
+    }
 
     const householdProfile: HouseholdProfile = {
       monthly_income_million_vnd: income,

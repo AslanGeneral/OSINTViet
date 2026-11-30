@@ -118,16 +118,17 @@ def _policy_step(
     shock: np.ndarray,
     reserves_min: float,
     archetype: str,
+    anchor_ib: float,
+    anchor_fx: float,
+    sofr_rate: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     i_ib = y_prev[:, calendar["ib"]]
     fx = y_prev[:, calendar["fx"]]
     reserves = y_prev[:, calendar["reserves"]]
-    sofr = np.full_like(i_ib, 5.0)
-    anchor_ib = 4.5
-    anchor_fx = 1.5
+    sofr = np.full_like(i_ib, float(sofr_rate))
     if archetype == "FREE_FLOATING_RESERVE":
         bills = branchless_clamp(1.2 * branchless_pos(sofr - i_ib), 0.0, 30.0)
-        omo = branchless_clamp(5.0 * branchless_pos(i_ib - 5.0), 0.0, 60.0)
+        omo = branchless_clamp(5.0 * branchless_pos(i_ib - sofr), 0.0, 60.0)
         fx_sold = np.zeros_like(i_ib)
         delta_res = np.zeros_like(i_ib)
     elif archetype == "HARD_PEG_CURRENCY_BOARD":
@@ -186,6 +187,9 @@ def run_counterfactual_simulation(
     sfc_tolerance: float = 4.5,
     archetype: str = "EMDE_IPF_CORRIDOR",
     mu_twist: Optional[np.ndarray] = None,
+    anchor_ib: Optional[float] = None,
+    anchor_fx: Optional[float] = None,
+    sofr_rate: float = 5.0,
 ) -> Dict[str, Any]:
     n_particles = int(n_particles)
     horizon = int(horizon)
@@ -194,6 +198,44 @@ def run_counterfactual_simulation(
     n_series = calib.n_series
     shock_dimension = int(min(max(3, shock_dimension), r))
     n_factors = calib.n_factors
+
+    def _observed_mean(index: int, label: str) -> float:
+        column = np.asarray(calib.y[:, index], dtype=float)
+        valid = column[np.isfinite(column)]
+        if valid.size == 0:
+            raise ValueError(
+                f"cannot derive {label} anchor: calibration series is empty"
+            )
+        return float(np.mean(valid))
+
+    calendar = {
+        "gdp": calib.core_index.get("GDP_YOY", 0),
+        "cpi": calib.core_index.get("CPI_YOY", 1),
+        "fx": calib.core_index.get("FX_DEPREC", 2),
+        "ib": calib.core_index.get("IB_RATE", 3),
+        "reserves": calib.core_index.get("FX_RESERVES", 4),
+        "npl": calib.core_index.get("NPL_RATIO", 5),
+        "credit": calib.core_index.get("CREDIT_GROWTH", 6),
+        "ca": calib.core_index.get("CURRENT_ACCOUNT", 7),
+        "fa": calib.core_index.get("FINANCIAL_ACCOUNT", 8),
+    }
+    # Policy anchors are calibrated from the observed panel means instead of
+    # fixed 4.5 / 1.5 constants.  The SOFR proxy is not part of the World Bank
+    # panel and therefore remains an explicit caller-supplied assumption.
+    anchor_ib_value = (
+        float(anchor_ib)
+        if anchor_ib is not None
+        else _observed_mean(calendar["ib"], "IB_RATE")
+    )
+    anchor_fx_value = (
+        float(anchor_fx)
+        if anchor_fx is not None
+        else _observed_mean(calendar["fx"], "FX_DEPREC")
+    )
+    if not np.isfinite(anchor_ib_value) or not np.isfinite(anchor_fx_value):
+        raise ValueError("policy anchors must be finite")
+    if not np.isfinite(float(sofr_rate)):
+        raise ValueError("sofr_rate must be finite")
 
     z, raw_weights, n_center = defensive_mixture_shocks(
         n_particles=n_particles,
@@ -216,27 +258,22 @@ def run_counterfactual_simulation(
     )
     shock_particle = elite_physical[shock_indices, :shock_dimension]
 
-    calendar = {
-        "gdp": calib.core_index.get("GDP_YOY", 0),
-        "cpi": calib.core_index.get("CPI_YOY", 1),
-        "fx": calib.core_index.get("FX_DEPREC", 2),
-        "ib": calib.core_index.get("IB_RATE", 3),
-        "reserves": calib.core_index.get("FX_RESERVES", 4),
-        "npl": calib.core_index.get("NPL_RATIO", 5),
-        "credit": calib.core_index.get("CREDIT_GROWTH", 6),
-        "ca": calib.core_index.get("CURRENT_ACCOUNT", 7),
-        "fa": calib.core_index.get("FINANCIAL_ACCOUNT", 8),
-    }
     nowcast = calib.nowcast_observables()
     initial_reserves = float(nowcast[calendar["reserves"]])
     if not np.isfinite(initial_reserves) or initial_reserves <= 0:
-        initial_reserves = 88.5
+        raise ValueError("calibrated initial FX reserves must be finite and positive")
     initial_reserves = max(initial_reserves, reserves_min)
 
     branch_paths: Dict[str, np.ndarray] = {}
     branch_factors: Dict[str, np.ndarray] = {}
     branch_regimes: Dict[str, np.ndarray] = {}
     branch_u: Dict[str, np.ndarray] = {}
+    # Particle i always uses Haar rotation i mod M_Q, exactly as in the
+    # endogenous Markov routine.  The assignment is fixed before the branch
+    # loop, so baseline/passive/active share the same rotation draws.
+    haar_index = (
+        np.arange(n_particles, dtype=np.int64) % int(calib.haar_bank.shape[1])
+    )
 
     for branch in ("baseline", "passive", "active"):
         state = np.repeat(
@@ -259,8 +296,11 @@ def run_counterfactual_simulation(
                 else calib.a_comp[regimes]
             )
             state = np.einsum("pij,pj->pi", a, state)
+            state[:, :r] += calib.var_intercept[None, :]
+            rotation = calib.haar_bank[regimes, haar_index]
+            rotated_z = np.einsum("pij,pj->pi", rotation, z[:, h, :])
             innovation = np.einsum(
-                "pij,pj->pi", calib.p_chol[regimes], z[:, h, :]
+                "pij,pj->pi", calib.p_chol[regimes], rotated_z
             )
             state[:, :r] += innovation
 
@@ -279,12 +319,15 @@ def run_counterfactual_simulation(
                         shock=shock_particle,
                         reserves_min=reserves_min,
                         archetype=archetype,
+                        anchor_ib=anchor_ib_value,
+                        anchor_fx=anchor_fx_value,
+                        sofr_rate=float(sofr_rate),
                     )
                 else:
                     policy = np.zeros((n_particles, 3), dtype=float)
                     i_next = branchless_clamp(
                         y_prev[:, calendar["ib"]]
-                        - 0.35 * (y_prev[:, calendar["ib"]] - 4.5),
+                        - 0.35 * (y_prev[:, calendar["ib"]] - anchor_ib_value),
                         1.0,
                         25.0,
                     )
@@ -345,6 +388,14 @@ def run_counterfactual_simulation(
         "shock_particle": shock_particle,
         "calendar": calendar,
         "initial_reserves": float(initial_reserves),
+        "policy_anchors": {
+            "anchor_ib": float(anchor_ib_value),
+            "anchor_fx": float(anchor_fx_value),
+            "sofr_rate": float(sofr_rate),
+            "source": "panel_mean" if anchor_ib is None or anchor_fx is None else "caller",
+        },
+        "haar_index_assignment": haar_index.tolist(),
+        "haar_bank_shape": list(calib.haar_bank.shape),
         "sobol_dimension": int(n_factors * horizon),
         "sobol_particles": n_particles,
         "sfc_tolerance": float(sfc_tolerance),

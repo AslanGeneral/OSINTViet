@@ -103,66 +103,8 @@
       <h2 class="font-serif text-2xl font-bold text-brand-dark">Tất Cả Bài Viết &amp; Chuyên Đề Phân Tích</h2>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
-      <!-- Article Card 1 -->
-      <article class="bg-white border border-gray-200 p-6 flex flex-col justify-between hover:border-brand-accent transition-colors">
-        <div>
-          <div class="flex justify-between text-xs font-mono text-gray-500 mb-2">
-            <span class="text-brand-accent font-bold">CHÍNH SÁCH TIỀN TỆ</span>
-            <span>24/10/2026</span>
-          </div>
-          <h3 class="font-serif text-lg font-bold text-brand-dark mb-2">
-            Tỷ giá USD/VND vượt ngưỡng 25.400: Doanh nghiệp nhập khẩu vật tư đối mặt áp lực kép
-          </h3>
-          <p class="text-xs text-gray-600 leading-relaxed mb-4">
-            Đo lường độ trễ 45 ngày giữa biến động tỷ giá và giá bán lẻ phân bón, thức ăn chăn nuôi tại đại lý cấp 2.
-          </p>
-        </div>
-        <div class="pt-3 border-t border-gray-100 flex items-center justify-between text-xs font-mono">
-          <span class="px-2 py-0.5 bg-red-100 text-red-800 font-bold border border-red-200">RỦI RO: CAO</span>
-          <span class="text-gray-400">Net Fuzzy: 0.89</span>
-        </div>
-      </article>
-
-      <!-- Article Card 2 -->
-      <article class="bg-white border border-gray-200 p-6 flex flex-col justify-between hover:border-brand-accent transition-colors">
-        <div>
-          <div class="flex justify-between text-xs font-mono text-gray-500 mb-2">
-            <span class="text-brand-accent font-bold">NÔNG SẢN XUẤT KHẨU</span>
-            <span>22/10/2026</span>
-          </div>
-          <h3 class="font-serif text-lg font-bold text-brand-dark mb-2">
-            Giải mã biến động giá gạo xuất khẩu: Nông dân ĐBSCL hưởng lợi hay chịu ép giá?
-          </h3>
-          <p class="text-xs text-gray-600 leading-relaxed mb-4">
-            Mô hình hóa chuỗi giá trị từ cánh đồng đến cảng biển cho thấy chi phí trung gian chiếm 38% lợi nhuận biên.
-          </p>
-        </div>
-        <div class="pt-3 border-t border-gray-100 flex items-center justify-between text-xs font-mono">
-          <span class="px-2 py-0.5 bg-amber-100 text-amber-800 font-bold border border-amber-200">RỦI RO: TRUNG BÌNH</span>
-          <span class="text-gray-400">Net Fuzzy: 0.81</span>
-        </div>
-      </article>
-
-      <!-- Article Card 3 -->
-      <article class="bg-white border border-gray-200 p-6 flex flex-col justify-between hover:border-brand-accent transition-colors">
-        <div>
-          <div class="flex justify-between text-xs font-mono text-gray-500 mb-2">
-            <span class="text-brand-accent font-bold">TÍN DỤNG DÂN SINH</span>
-            <span>19/10/2026</span>
-          </div>
-          <h3 class="font-serif text-lg font-bold text-brand-dark mb-2">
-            Lãi suất liên ngân hàng hạ nhiệt nhưng lãi suất vay tiêu dùng gia đình có giảm tương ứng?
-          </h3>
-          <p class="text-xs text-gray-600 leading-relaxed mb-4">
-            Biên độ lãi suất cho vay cá nhân vẫn neo cao, tạo gánh nặng trả góp hàng tháng cho người mua nhà lần đầu.
-          </p>
-        </div>
-        <div class="pt-3 border-t border-gray-100 flex items-center justify-between text-xs font-mono">
-          <span class="px-2 py-0.5 bg-emerald-100 text-emerald-800 font-bold border border-emerald-200">RỦI RO: THẤP</span>
-          <span class="text-gray-400">Net Fuzzy: 0.94</span>
-        </div>
-      </article>
+    <div id="articles_grid" class="grid grid-cols-1 md:grid-cols-3 gap-8">
+      <div class="text-xs font-mono text-gray-500 animate-pulse">Đang tải danh sách bài viết từ máy chủ...</div>
     </div>
   </div>
 </section>
@@ -171,7 +113,85 @@
 
 {% block extra_scripts %}
 <script>
-  // Reading Room interactive scripts
+  // Reading Room interactive scripts. Every value rendered below comes from the
+  // API response; the page never substitutes synthetic article or impact data.
+  const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[char]));
+
+  const formatPercent = (value) => {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return null;
+    return `${numeric >= 0 ? '+' : ''}${numeric.toFixed(2)}%`;
+  };
+
+  const formatDate = (value) => {
+    if (!value) return '';
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) return '';
+    return parsed.toLocaleDateString('vi-VN');
+  };
+
+  const safeHttpUrl = (value) => {
+    if (!value) return null;
+    try {
+      const parsed = new URL(String(value), window.location.origin);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  };
+
+  async function loadArticles() {
+    const grid = document.getElementById('articles_grid');
+    if (!grid) return;
+    try {
+      const response = await fetch('/api/v1/reading-room/articles?limit=6');
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail = payload && typeof payload.detail === 'string' ? payload.detail : `HTTP ${response.status}`;
+        throw new Error(detail);
+      }
+      if (!Array.isArray(payload) || payload.length === 0) {
+        grid.innerHTML = '<div class="text-xs font-mono text-gray-500">Kho dữ liệu chưa có bài viết nào. Hãy chạy quy trình thu thập dữ liệu để bổ sung nguồn.</div>';
+        return;
+      }
+      grid.innerHTML = payload.map((article) => {
+        const title = escapeHtml(article.title || 'Bài viết chưa có tiêu đề');
+        const chapeau = escapeHtml(article.chapeau || '');
+        const source = escapeHtml(article.source || '');
+        const tag = escapeHtml(article.domain_tag || '');
+        const date = escapeHtml(formatDate(article.ingested_at));
+        const url = safeHttpUrl(article.url);
+        const heading = url
+          ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="hover:text-brand-accent">${title}</a>`
+          : title;
+        const relevance = Number(article.relevance_score);
+        const relevanceLabel = Number.isFinite(relevance)
+          ? `<span class="text-gray-500">Điểm liên quan: ${escapeHtml(relevance.toFixed(3))}</span>`
+          : '';
+        return `
+          <article class="bg-white border border-gray-200 p-6 flex flex-col justify-between hover:border-brand-accent transition-colors">
+            <div>
+              <div class="flex justify-between gap-3 text-xs font-mono text-gray-500 mb-2">
+                <span class="text-brand-accent font-bold">${tag || source}</span>
+                <span>${date}</span>
+              </div>
+              <h3 class="font-serif text-lg font-bold text-brand-dark mb-2">${heading}</h3>
+              <p class="text-xs text-gray-600 leading-relaxed mb-4">${chapeau}</p>
+            </div>
+            <div class="pt-3 border-t border-gray-100 flex items-center justify-between text-xs font-mono">
+              <span class="text-gray-500">${source}</span>
+              ${relevanceLabel}
+            </div>
+          </article>
+        `;
+      }).join('');
+    } catch (error) {
+      grid.innerHTML = `<div class="text-xs font-mono text-red-700">Không tải được danh sách bài viết: ${escapeHtml(error.message)}</div>`;
+    }
+  }
+
   document.getElementById('btn_analyze_submit')?.addEventListener('click', async () => {
     const text = document.getElementById('raw_article_text').value;
     const url = document.getElementById('source_url').value;
@@ -187,56 +207,108 @@
     box.classList.remove('hidden');
 
     try {
-      const resp = await fetch('/api/v1/reading-room/breakdown', {
+      const response = await fetch('/api/v1/reading-room/breakdown', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ raw_article_text: text, source_url: url })
       });
-      if (!resp.ok) {
-        throw new Error('Mã phản hồi: ' + resp.status);
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail = payload && typeof payload.detail === 'string' ? payload.detail : `HTTP ${response.status}`;
+        throw new Error(detail);
       }
-      const data = await resp.json();
+
+      const impacts = Array.isArray(payload.micro_impacts) ? payload.micro_impacts : [];
+      const actions = Array.isArray(payload.recommended_actions) ? payload.recommended_actions : [];
+      const confidence = Number(payload.confidence_score);
+      const impactRows = impacts.length
+        ? impacts.map((impact) => {
+            const percent = formatPercent(impact.expected_change_pct);
+            const numeric = Number(impact.expected_change_pct);
+            const badgeClass = Number.isFinite(numeric) && numeric < 0
+              ? 'bg-emerald-100 text-emerald-800'
+              : 'bg-red-100 text-red-800';
+            return `
+              <li class="p-2.5 bg-white border border-gray-200">
+                <div class="flex items-center justify-between gap-3">
+                  <span class="font-bold text-brand-dark">${escapeHtml(impact.category || 'Nhóm chi tiêu')}</span>
+                  <span class="font-mono text-[11px] px-2 py-0.5 ${badgeClass}">${escapeHtml(percent || 'Không có số liệu')}</span>
+                </div>
+                <div class="text-gray-600 pt-1">${escapeHtml(impact.layman_explanation || '')}</div>
+              </li>
+            `;
+          }).join('')
+        : '<li class="text-gray-500">Mô hình không trả về tác động vi mô nào.</li>';
+      const actionRows = actions.length
+        ? actions.map((action, index) => `<li>[${index + 1}] ${escapeHtml(action)}</li>`).join('')
+        : '<li class="text-gray-500">Mô hình không trả về hành động khuyến nghị nào.</li>';
+      const confidenceLabel = Number.isFinite(confidence)
+        ? `${Math.round(confidence * 100)}%`
+        : 'Không có số liệu';
+
       content.innerHTML = `
-        <div class="space-y-2">
-          <div class="font-bold text-brand-dark">Tóm tắt đại chúng:</div>
-          <div>${data.layman_summary || 'Đã phân tích cấu trúc thành công.'}</div>
+        <div class="space-y-3">
+          ${payload.article_title ? `<div class="font-bold text-brand-dark">${escapeHtml(payload.article_title)}</div>` : ''}
+          ${payload.original_macro_thesis ? `<div><span class="font-bold text-brand-dark">Luận điểm vĩ mô:</span> ${escapeHtml(payload.original_macro_thesis)}</div>` : ''}
+          <div><span class="font-bold text-brand-dark">Tóm tắt đại chúng:</span> ${escapeHtml(payload.layman_summary || '')}</div>
           <div class="font-bold text-brand-dark pt-2">Tác động cụ thể lên chi tiêu:</div>
-          <ul class="list-disc list-inside space-y-1">
-            ${(data.household_impacts || ['Giá thực phẩm dự báo biến động nhẹ', 'Nhiên liệu tiêu thụ tăng không đáng kể']).map(i => `<li>${i}</li>`).join('')}
-          </ul>
+          <ul class="space-y-2">${impactRows}</ul>
+          <div class="font-bold text-brand-dark pt-2">Hành động khuyến nghị:</div>
+          <ul class="list-disc list-inside space-y-1">${actionRows}</ul>
+          <div class="text-gray-500 pt-2">Điểm tin cậy do mô hình trả về: ${escapeHtml(confidenceLabel)}</div>
         </div>
       `;
-    } catch (err) {
-      content.innerHTML = `<span class="text-red-700">Lỗi kết nối máy chủ LLM (Đảm bảo backend và Ollama đang chạy): ${err.message}</span>`;
+    } catch (error) {
+      content.innerHTML = `<span class="text-red-700">Lỗi phân tích bài viết: ${escapeHtml(error.message)}</span>`;
     }
   });
 
   document.getElementById('btn_semantic_search')?.addEventListener('click', async () => {
-    const q = document.getElementById('semantic_search_input').value;
+    const query = document.getElementById('semantic_search_input').value;
     const resBox = document.getElementById('semantic_search_results');
-    if (!q.trim()) return;
+    if (!query.trim()) return;
 
     resBox.innerHTML = '<div class="text-gray-500 font-mono animate-pulse">Đang đối chiếu vector embedding...</div>';
     try {
-      const resp = await fetch('/api/v1/reading-room/semantic-search', {
+      const response = await fetch('/api/v1/reading-room/semantic-search', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ query: q, top_k: 3 })
+        body: JSON.stringify({ query: query, top_k: 3 })
       });
-      const data = await resp.json();
-      if (data.results && data.results.length > 0) {
-        resBox.innerHTML = data.results.map(r => `
-          <div class="p-2.5 bg-white border border-gray-200">
-            <div class="font-bold text-brand-dark">${r.title || 'Bài viết liên quan'}</div>
-            <div class="text-gray-600">${r.snippet || r.text || ''}</div>
-          </div>
-        `).join('');
-      } else {
-        resBox.innerHTML = '<div class="text-gray-500">Đã tìm kiếm nhưng chưa có tài liệu tương đồng vượt ngưỡng tương đồng 0.42.</div>';
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        const detail = payload && typeof payload.detail === 'string' ? payload.detail : `HTTP ${response.status}`;
+        throw new Error(detail);
       }
-    } catch (e) {
-      resBox.innerHTML = `<div class="text-red-600">Lỗi tìm kiếm: ${e.message}</div>`;
+      const results = Array.isArray(payload.results) ? payload.results : [];
+      if (results.length === 0) {
+        resBox.innerHTML = '<div class="text-gray-500">Không có kết quả tìm kiếm nào được trả về.</div>';
+        return;
+      }
+      resBox.innerHTML = results.map((result) => {
+        const document = result.document || '';
+        const metadata = result.metadata || {};
+        if (!document) {
+          return `<div class="p-2.5 bg-amber-50 border border-amber-200 text-amber-900">${escapeHtml(result.message_vi || 'Kho dữ liệu không đủ bằng chứng cho truy vấn này.')}</div>`;
+        }
+        const title = metadata.title || metadata.source || 'Tài liệu liên quan';
+        const similarity = Number(result.similarity);
+        const similarityLabel = Number.isFinite(similarity)
+          ? `<span class="text-[10px] font-mono text-gray-500">Độ tương đồng: ${escapeHtml(similarity.toFixed(3))}</span>`
+          : '';
+        return `
+          <div class="p-2.5 bg-white border border-gray-200 space-y-1">
+            <div class="font-bold text-brand-dark">${escapeHtml(title)}</div>
+            <div class="text-gray-600">${escapeHtml(document)}</div>
+            ${similarityLabel}
+          </div>
+        `;
+      }).join('');
+    } catch (error) {
+      resBox.innerHTML = `<div class="text-red-600">Lỗi tìm kiếm: ${escapeHtml(error.message)}</div>`;
     }
   });
+
+  loadArticles();
 </script>
 {% endblock %}

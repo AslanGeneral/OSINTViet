@@ -305,17 +305,19 @@ class MicroChannelEngine:
         active = snapshot.get("active") or {}
         core = snapshot.get("core_series") or {}
         liquid = profile.liquid_assets_million_vnd
-        stressed_rate = active.get("interbank_peak_p95_pct")
+        stressed_rate = active.get("interbank_mean_pct")
+        stress_cpi = active.get("cpi_yoy_mean_pct")
         baseline_rate = core.get("IB_RATE")
-        cpi = core.get("CPI_YOY")
+        base_cpi = core.get("CPI_YOY")
         if (
             liquid is not None
             and stressed_rate is not None
+            and stress_cpi is not None
             and baseline_rate is not None
-            and cpi is not None
+            and base_cpi is not None
         ):
-            baseline_real = float(baseline_rate) - float(cpi)
-            stress_real = float(stressed_rate) - float(cpi)
+            baseline_real = float(baseline_rate) - float(base_cpi)
+            stress_real = float(stressed_rate) - float(stress_cpi)
             delta_monthly = (
                 float(liquid) * (stress_real - baseline_real) / 100.0 / 12.0
             )
@@ -332,12 +334,16 @@ class MicroChannelEngine:
                 direction=direction,
                 mechanism=(
                     "Giả định tài sản lỏng hưởng lãi suất gần với lãi suất liên "
-                    "ngân hàng; lợi suất thực bằng lãi suất danh nghĩa trừ CPI."
+                    "ngân hàng trung bình của kịch bản; lợi suất thực bằng lãi "
+                    "suất danh nghĩa trừ CPI trung bình của cùng kịch bản, không "
+                    "dùng lại CPI cơ sở cho nhánh stress."
                 ),
                 magnitude_status="computed",
                 magnitude_value=(
                     f"Thu nhập lãi thực hàng tháng thay đổi {delta_monthly:+.4f} "
-                    f"triệu VND trên {_fmt(float(liquid))} triệu VND tài sản lỏng."
+                    f"triệu VND trên {_fmt(float(liquid))} triệu VND tài sản lỏng "
+                    f"(r_stress={float(stressed_rate):.3f}%, CPI_stress="
+                    f"{float(stress_cpi):.3f}%)."
                 ),
                 source_or_formula=(
                     "r_real = r_nominal - CPI; monthly = liquid * Δr_real/100/12; "
@@ -348,7 +354,8 @@ class MicroChannelEngine:
             channel="savings_return",
             direction="ambiguous",
             mechanism=(
-                "Cần số dư tài sản lỏng và lãi suất/CPI trong artifact để tính "
+                "Cần số dư tài sản lỏng, lãi suất cơ sở, CPI cơ sở và lãi "
+                "suất/CPI trung bình của nhánh stress trong artifact để tính "
                 "lợi suất thực; hiện thiếu dữ liệu."
             ),
             magnitude_status="not_estimated",

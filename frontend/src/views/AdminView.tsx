@@ -10,6 +10,10 @@ import {
   saveUnifiedApiConfig,
   testUnifiedApi,
   purgeAllArticles,
+  verifyAdminPasscode,
+  storeAdminPasscode,
+  clearAdminPasscode,
+  hasAdminPasscode,
 } from '../services/api';
 import { SystemStats } from '../types';
 import {
@@ -36,9 +40,10 @@ export const AdminView: React.FC = () => {
   const { language, t } = useLanguage();
   const { config, updateConfig } = useSiteConfig();
 
-  // Authentication state (Admin Passcode)
+  // Authentication state (Admin Passcode). The backend is the only authority:
+  // the passcode is verified by POST /admin/verify before any admin call.
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return sessionStorage.getItem('admin_authenticated') === 'true';
+    return hasAdminPasscode();
   });
   const [passcode, setPasscode] = useState('');
   const [authError, setAuthError] = useState(false);
@@ -119,15 +124,23 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  const handleLogin = (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (passcode === 'vro_change_this_secret_passcode_123' || passcode.length >= 4) {
+    const candidate = passcode.trim();
+    if (!candidate) {
+      setAuthError(true);
+      return;
+    }
+    try {
+      await verifyAdminPasscode(candidate);
+      storeAdminPasscode(candidate);
       setIsAuthenticated(true);
-      sessionStorage.setItem('admin_authenticated', 'true');
       setAuthError(false);
+      setPasscode('');
       loadStats();
       loadUnifiedApi();
-    } else {
+    } catch (err) {
+      clearAdminPasscode();
       setAuthError(true);
     }
   };
@@ -169,7 +182,7 @@ export const AdminView: React.FC = () => {
       });
       setDistributorTestResult(res);
     } catch (err: any) {
-      setDistributorTestResult({ status: 'error', detail: err.message });
+      setDistributorTestResult({ status: 'error', error: err.message });
     } finally {
       setDistributorTesting(false);
     }
@@ -260,7 +273,7 @@ export const AdminView: React.FC = () => {
       const res = await testApi(target);
       setTestResult(res);
     } catch (err: any) {
-      setTestResult({ status: 'error', error: err.message });
+      setTestResult({ status: 'error', target, error: err.message });
     } finally {
       setTestingTarget(null);
     }
@@ -313,9 +326,10 @@ export const AdminView: React.FC = () => {
               onChange={(e) => setPasscode(e.target.value)}
               placeholder="Nhập admin passcode..."
               className="w-full p-2.5 border border-gray-300 rounded focus:border-brand-accent outline-none"
+              autoComplete="current-password"
             />
             <div className="text-[10px] text-gray-400 mt-1">
-              Gợi ý mật mã mặc định: vro_change_this_secret_passcode_123
+              Khóa quản trị do quản trị viên hệ thống cấu hình trong biến môi trường ADMIN_PASSCODE.
             </div>
           </div>
 
@@ -363,7 +377,7 @@ export const AdminView: React.FC = () => {
 
             <button
               onClick={() => {
-                sessionStorage.removeItem('admin_authenticated');
+                clearAdminPasscode();
                 setIsAuthenticated(false);
               }}
               className="self-start sm:self-auto px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-300 font-mono text-xs rounded border border-gray-700 transition-colors"
@@ -666,9 +680,9 @@ export const AdminView: React.FC = () => {
                   </div>
                 )}
 
-                {distributorTestResult.detail && (
+                {(distributorTestResult.error || distributorTestResult.detail) && (
                   <div className="text-red-700 text-xs">
-                    Chi tiết: {distributorTestResult.detail}
+                    Chi tiết: {distributorTestResult.error || distributorTestResult.detail}
                   </div>
                 )}
 
@@ -928,7 +942,9 @@ export const AdminView: React.FC = () => {
                 <div className="p-3 bg-gray-50 border border-gray-200 space-y-1">
                   <div className="flex justify-between text-gray-500">
                     <span>Admin Master Passcode:</span>
-                    <span className="font-bold text-brand-accent">•••••••• (Active)</span>
+                    <span className="font-bold text-brand-accent">
+                      {stats?.tokens?.admin_passcode || 'Chưa cấu hình'}
+                    </span>
                   </div>
                   <div className="text-[10px] text-gray-400">X-Admin-Passcode validation gate</div>
                 </div>
@@ -1041,26 +1057,39 @@ export const AdminView: React.FC = () => {
                 <table className="w-full text-left">
                   <thead className="bg-gray-100 text-gray-600 uppercase text-[10px] border-b border-gray-200">
                     <tr>
-                      <th className="p-2.5">Run ID</th>
-                      <th className="p-2.5">Bản ghi Verified</th>
+                      <th className="p-2.5">Run ID / Audit ID</th>
+                      <th className="p-2.5">Đã kiểm tra / Đã xóa</th>
                       <th className="p-2.5">Kết quả Purge</th>
-                      <th className="p-2.5">Thời điểm</th>
+                      <th className="p-2.5">Yêu cầu lúc</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {errorLogs?.recent_purges?.length > 0 ? (
                       errorLogs.recent_purges.map((log: any, idx: number) => (
-                        <tr key={idx} className="hover:bg-gray-50">
-                          <td className="p-2.5 font-bold text-brand-dark">{log.run_id}</td>
-                          <td className="p-2.5">{log.verified_count} bản ghi</td>
-                          <td className="p-2.5 text-emerald-700 font-bold">{log.outcome}</td>
-                          <td className="p-2.5 text-gray-400">{new Date(log.purged_at).toLocaleString()}</td>
+                        <tr key={log.audit_id || idx} className="hover:bg-gray-50">
+                          <td className="p-2.5 font-bold text-brand-dark">
+                            {log.run_id}
+                            <div className="text-[10px] text-gray-400 font-normal">{log.audit_id}</div>
+                          </td>
+                          <td className="p-2.5">
+                            {log.entries_verified} / {log.entries_removed}
+                            {log.dry_run ? ' (dry-run)' : ''}
+                          </td>
+                          <td className="p-2.5 text-emerald-700 font-bold">
+                            {log.outcome}
+                            {log.error_redacted ? (
+                              <div className="text-[10px] text-red-600 font-normal">{log.error_redacted}</div>
+                            ) : null}
+                          </td>
+                          <td className="p-2.5 text-gray-400">
+                            {log.requested_at ? new Date(log.requested_at).toLocaleString() : '—'}
+                          </td>
                         </tr>
                       ))
                     ) : (
                       <tr>
                         <td colSpan={4} className="p-4 text-center text-gray-400">
-                          Chưa có sự cố cách ly nào được ghi nhận. Hệ thống an toàn 100%.
+                          Chưa có bản ghi purge audit nào.
                         </td>
                       </tr>
                     )}

@@ -86,27 +86,39 @@ async def _run(args: argparse.Namespace) -> int:
     return 1
 
 
+_PIPELINE_V2_FLAGS = frozenset(
+    {
+        "--mode",
+        "--context-file",
+        "--household-file",
+        "--allow-dual",
+        "--skip-orchestrator",
+        "--byok-stdin",
+        "--live",
+        "--dry-run",
+    }
+)
+
+
+def _is_pipeline_v2_invocation(argv: list[str]) -> bool:
+    """Detect v2 flags in both ``--mode macro`` and ``--mode=macro`` form."""
+    if not argv:
+        return False
+    if argv[0] in {"quarantine-list", "quarantine-delete"}:
+        return True
+    for argument in argv:
+        flag = argument.split("=", 1)[0]
+        if flag in _PIPELINE_V2_FLAGS:
+            return True
+    return False
+
+
 def main() -> int:
     argv = sys.argv[1:]
     # Pipeline v2 owns a distinct flag set.  Dispatching before the legacy
     # parser keeps old commands working exactly as before while making
     # ``--mode`` a single entry point for the new pipeline.
-    if argv and (
-        argv[0] in {"quarantine-list", "quarantine-delete"}
-        or any(
-            flag in argv
-            for flag in (
-                "--mode",
-                "--context-file",
-                "--household-file",
-                "--allow-dual",
-                "--skip-orchestrator",
-                "--byok-stdin",
-                "--live",
-                "--dry-run",
-            )
-        )
-    ):
+    if _is_pipeline_v2_invocation(argv):
         from app.pipeline_v2.cli import main as pipeline_main
 
         return pipeline_main(argv)

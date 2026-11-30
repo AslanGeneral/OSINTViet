@@ -3,9 +3,11 @@ from typing import List
 from .survey_task import SurveyResponse
 
 def aggregate_survey_metrics(results: List[SurveyResponse]) -> dict:
+    if not results:
+        raise ValueError("Không thể tổng hợp survey rỗng.")
     total_agents = len(results)
     cuts_count = sum(1 for r in results if r.will_cut_spending)
-    cut_ratio = cuts_count / total_agents if total_agents > 0 else 0.0
+    cut_ratio = cuts_count / total_agents
 
     sentiments = np.array([r.sentiment_score for r in results])
     mean_sentiment = float(np.mean(sentiments))
@@ -30,5 +32,12 @@ def aggregate_survey_metrics(results: List[SurveyResponse]) -> dict:
             "std": round(std_sentiment, 4),
             "confidence_interval_95": [round(ci_lower, 4), round(ci_upper, 4)]
         },
-        "cut_breakdown": categories
+        "cut_breakdown": categories,
+        # These are deterministic demo responses, not field observations.
+        "data_source": "mock",
+        "is_synthetic": True,
+        "warning_vi": (
+            "Kết quả mô phỏng tổng hợp từ phản hồi mock; không dùng làm "
+            "bằng chứng thực nghiệm."
+        ),
     }

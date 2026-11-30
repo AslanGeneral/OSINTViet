@@ -14,7 +14,6 @@ can see exactly which structured object moved through each stage.
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import re
@@ -31,6 +30,7 @@ from pydantic import BaseModel, ValidationError
 from app.core.config import settings
 from app.core.plugin_registry import hub
 from app.core.smart_key_router import JUDGE_ROLES, SmartKeyPoolRouter
+from app.sandbox.static_guard import validate_sandbox_source
 from app.schemas.universal_orchestrator_schema import (
     IngestedClusterSchema,
     MetricBoundSpec,
@@ -147,10 +147,9 @@ def _validate_sandbox_code(
     # the letters "nan") and ``inflation_rate`` (which contains "inf").
     if re.search(r"(?<![a-z0-9_])(nan|inf|infinity)(?![a-z0-9_])", lowered):
         return False, "python_simulation_code must not emit NaN/Infinity"
-    try:
-        ast.parse(code)
-    except SyntaxError as exc:
-        return False, f"python_simulation_code has a syntax error: {exc}"
+    violation = validate_sandbox_source(code)
+    if violation is not None:
+        return False, f"python_simulation_code rejected by static guard: {violation}"
 
     ticket = _extract_repair_ticket(user_prompt) or {}
     bounds = ticket.get("metric_bounds") or []
@@ -603,7 +602,14 @@ class JsonEnforcingRouter:
         self.endpoints = getattr(inner, "endpoints", [])
         self._worker_models_in_use = getattr(inner, "_worker_models_in_use", set())
         self._judge_models_in_use = getattr(inner, "_judge_models_in_use", set())
-        self.last_model = getattr(inner, "last_model", "")
+
+    @property
+    def last_model(self) -> str:
+        """Expose the inner router's live value instead of a stale copy."""
+        return str(
+            getattr(self.inner, "last_model", "")
+            or getattr(self.inner, "model", "")
+        )
 
     async def _generate_validated(
         self,
@@ -612,6 +618,7 @@ class JsonEnforcingRouter:
         system_prompt: str,
         user_prompt: str,
         temperature: float,
+        preferred_model: Optional[str] = None,
         max_attempts: int = 2,
     ) -> Dict[str, Any]:
         call_id = uuid.uuid4().hex[:12]
@@ -632,6 +639,7 @@ class JsonEnforcingRouter:
                     role=role,
                     system_prompt=f"{system_prompt}\n\n{JSON_ONLY_INSTRUCTION}",
                     user_prompt=effective_user,
+                    preferred_model=preferred_model,
                     temperature=temperature,
                 )
                 parsed = extract_json_object(raw)
@@ -647,7 +655,7 @@ class JsonEnforcingRouter:
                 self.trace.record(
                     call_id=call_id,
                     role=role,
-                    model=getattr(self.inner, "last_model", ""),
+                    model=self.last_model,
                     attempt=attempt,
                     final=attempt >= max_attempts,
                     started_at=started,
@@ -671,7 +679,7 @@ class JsonEnforcingRouter:
             self.trace.record(
                 call_id=call_id,
                 role=role,
-                model=getattr(self.inner, "last_model", ""),
+                model=self.last_model,
                 attempt=attempt,
                 final=True,
                 started_at=started,
@@ -701,6 +709,7 @@ class JsonEnforcingRouter:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             temperature=temperature,
+            preferred_model=preferred_model,
         )
         return json.dumps(payload, ensure_ascii=False)
 
@@ -741,19 +750,45 @@ class JsonEnforcingRouter:
                 await result
 
 
-def _has_cloud_pool() -> bool:
+def _keys_pool_has_valid_entry() -> bool:
     keys_file = Path("keys_pool.json")
-    if keys_file.exists():
-        try:
-            payload = json.loads(keys_file.read_text(encoding="utf-8"))
-        except Exception:
-            payload = None
-        if isinstance(payload, list) and payload:
+    if not keys_file.exists():
+        return False
+    try:
+        payload = json.loads(keys_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(payload, list):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and str(entry.get("base_url") or "").strip()
+        and str(entry.get("api_key") or "").strip()
+        and str(entry.get("model") or "").strip()
+        for entry in payload
+    )
+
+
+def _extra_api_has_valid_entry() -> bool:
+    for entry in settings.EXTRA_API_KEYS.split(","):
+        parts = entry.strip().split("|")
+        if len(parts) == 3 and all(part.strip() for part in parts):
             return True
+    return False
+
+
+def _has_cloud_pool() -> bool:
+    """Mirror SmartKeyPoolRouter._load_endpoints so an empty pool is never built."""
+    if _keys_pool_has_valid_entry():
+        return True
+    if settings.GEMINI_API_KEYS.strip():
+        return True
+    if _extra_api_has_valid_entry():
+        return True
     return bool(
-        settings.GEMINI_API_KEYS.strip()
-        or settings.EXTRA_API_KEYS.strip()
-        or (settings.CLOUD_API_KEY.strip() and settings.CLOUD_MODEL_NAME.strip())
+        settings.CLOUD_API_KEY.strip()
+        and settings.CLOUD_API_BASE_URL.strip()
+        and settings.CLOUD_MODEL_NAME.strip()
     )
 
 

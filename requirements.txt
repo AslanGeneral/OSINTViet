@@ -73,7 +73,16 @@ wrapt==2.5.0
 xxhash==4.0.1
 yarl==1.25.1
 
-# Bổ sung cho Universal Orchestrator v2.0 [DT §9/§10/§11, hàng 17]
-chromadb
-problog
-jinja2
+# Universal Orchestrator v2.0 [DT §9/§10/§11, hàng 17]
+chromadb>=1.5.0
+problog>=2.3.0
+jinja2>=3.1.6
+
+# CLIO-CUSP 8192 v4 Kernel & Subsystem dependencies (synced with pyproject.toml)
+torch>=2.5.0
+timesfm[torch,xreg]==3.0.2
+transformers>=4.48.0
+safetensors>=0.5.3
+igraph>=0.11.6
+leidenalg>=0.10.2
+polars>=1.12.0

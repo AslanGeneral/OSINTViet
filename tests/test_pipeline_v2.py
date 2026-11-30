@@ -733,8 +733,9 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
                 return {"task_id": self.task_id, "domain_tag": self.domain_tag}
 
         class FakePipeline:
-            def __init__(self, router, blackboard):
+            def __init__(self, router, blackboard, **kwargs):
                 self.router = router
+                self.kwargs = kwargs
 
             async def run(self, *args, **kwargs):
                 return FakeOutput()

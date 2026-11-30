@@ -333,14 +333,29 @@ class HouseholdProfile(_ExtensibleModel):
         return HouseholdProfile(**merged)
 
 
-_NUMBER = r"(\d+(?:[.,]\d+)?)"
+_NUMBER = r"(\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)"
 _THOUSAND = r"(?:nghìn|ngàn|k)"
 _MILLION = r"(?:triệu|tr|million|m)"
 _BILLION = r"(?:tỷ|ti|tỉ|billion|bn)"
 
 
 def _to_float(raw: str) -> float:
-    return float(raw.replace(".", "").replace(",", ".")) if "," in raw and "." in raw else float(raw.replace(",", "."))
+    """Parse a Vietnamese/English decimal without mixing separators.
+
+    ``1,200.5`` and ``1.200,5`` both mean 1200.5.  Repeated separators are
+    thousands separators (``1.200.000``).  A single comma remains a decimal
+    comma and a single dot remains a decimal dot.
+    """
+    text = str(raw).strip().replace(" ", "")
+    if "," in text and "." in text:
+        if text.rfind(",") > text.rfind("."):
+            return float(text.replace(".", "").replace(",", "."))
+        return float(text.replace(",", ""))
+    if text.count(".") > 1:
+        return float(text.replace(".", ""))
+    if text.count(",") > 1:
+        return float(text.replace(",", ""))
+    return float(text.replace(",", "."))
 
 
 def _scale(prefix: str, suffix: str) -> float:
@@ -384,7 +399,7 @@ def parse_household_numbers(free_text: str) -> HouseholdProfile:
         rf"(?:trả\s*nợ|debt\s*service)[^\d]{{0,40}}(?P<value>{_NUMBER})\s*(?P<unit>{_MILLION}|{_BILLION}|{_THOUSAND})?"
     )
     debt_balance = find(
-        rf"(?:dư\s*nợ|khoản\s*nợ|debt\s*balance|nợ)[^\d]{{0,40}}(?P<value>{_NUMBER})\s*(?P<unit>{_MILLION}|{_BILLION}|{_THOUSAND})?"
+        rf"(?:dư\s*nợ|khoản\s*nợ|debt\s*balance|(?<!trả\s)nợ)[^\d]{{0,40}}(?P<value>{_NUMBER})\s*(?P<unit>{_MILLION}|{_BILLION}|{_THOUSAND})?"
     )
     adults = re.search(r"(\d+)\s*(?:người\s*lớn|adults?)", text)
     children = re.search(r"(\d+)\s*(?:trẻ\s*em|con|children|kids?)", text)

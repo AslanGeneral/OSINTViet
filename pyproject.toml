@@ -5,9 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "clio-cusp-8192-engine"
 version = "4.0.0"
-description = "CLIO-CUSP state estimation and Array-mRQMC kernel"
+description = "OSINTViet platform & CLIO-CUSP state estimation and Array-mRQMC kernel"
 requires-python = ">=3.11"
 dependencies = [
+  # CLIO-CUSP kernel & time-series forecasting
   "torch>=2.5.0",
   "timesfm[torch,xreg]==3.0.2",
   "transformers>=4.48.0",
@@ -18,6 +19,32 @@ dependencies = [
   "scipy>=1.14.1",
   "polars>=1.12.0",
   "numpy>=1.26.4",
+  # Web, API, storage & scraping
+  "fastapi>=0.143.0",
+  "uvicorn>=0.54.0",
+  "starlette>=1.7.0",
+  "jinja2>=3.1.6",
+  "sqlmodel>=0.0.48",
+  "sqlalchemy>=2.1.4",
+  "aiosqlite>=0.22.1",
+  "pydantic>=2.14.0",
+  "pydantic-settings>=2.15.0",
+  "httpx>=0.28.1",
+  "aiohttp>=3.14.4",
+  "beautifulsoup4>=4.15.0",
+  "playwright>=1.63.0",
+  "python-dotenv>=1.2.4",
+  "pyyaml>=6.0.3",
+  # Vector store, logic, econometrics & data
+  "chromadb>=1.5.0",
+  "problog>=2.3.0",
+  "arch>=8.0.0",
+  "pmdarima>=2.1.1",
+  "statsmodels>=0.15.0",
+  "scikit-learn>=1.9.1",
+  "pandas>=3.0.0",
+  "pyarrow>=26.0.0",
+  "datasets>=5.1.0",
 ]
 
 [tool.setuptools]

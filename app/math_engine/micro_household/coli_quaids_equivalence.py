@@ -98,6 +98,7 @@ class CostOfLivingAndEquivalenceEngine:
         p_0: np.ndarray,
         p_1: np.ndarray,
         d_equiv: np.ndarray,
+        d_equiv_base: Optional[np.ndarray] = None,
     ) -> Dict[str, np.ndarray]:
         """Evaluate QUAIDS shares, Konus bounds, Fisher/Tornqvist and CV."""
         x_nominal = np.asarray(x_nominal, dtype=np.float64).reshape(-1)
@@ -127,7 +128,22 @@ class CostOfLivingAndEquivalenceEngine:
         elif d_equiv.shape != (n_hh, k_rep):
             raise ValueError("d_equiv shape must match (N_hh, K_rep)")
 
+        if d_equiv_base is None:
+            d_equiv_base_arr = np.asarray(d_equiv[:, 0], dtype=np.float64)
+        else:
+            d_equiv_base_arr = np.asarray(d_equiv_base, dtype=np.float64).reshape(-1)
+            if d_equiv_base_arr.size == 1:
+                d_equiv_base_arr = np.full(n_hh, float(d_equiv_base_arr[0]))
+            if d_equiv_base_arr.shape != (n_hh,):
+                raise ValueError("d_equiv_base must have one value per household")
+
+        ln_p0 = np.log(np.maximum(1e-8, p_0))
         ln_p1 = np.log(np.maximum(1e-8, p_1))
+
+        quad_p0 = 0.5 * float(ln_p0 @ self.gamma_matrix @ ln_p0)
+        ln_a_p0 = self.alpha_0 + float(ln_p0 @ self.alpha) + quad_p0
+        b_p0 = float(np.exp(ln_p0 @ self.beta))
+
         quad_term = 0.5 * np.einsum(
             "km,mn,kn->k", ln_p1, self.gamma_matrix, ln_p1
         )
@@ -137,19 +153,28 @@ class CostOfLivingAndEquivalenceEngine:
         ln_x_real = np.log(
             np.maximum(1e-6, x_nominal[:, None] / np.maximum(1e-6, d_equiv))
         ) - ln_a_p1[None, :]
+        # The observed base share already contains the QUAIDS expenditure
+        # terms evaluated at p_0.  A local update must therefore difference
+        # the expenditure terms instead of adding the post-shock term to the
+        # base share.  Otherwise p_1 == p_0 would still move the shares.
+        ln_x_real_0 = np.log(
+            np.maximum(1e-6, x_nominal / np.maximum(1e-6, d_equiv_base_arr))
+        ) - ln_a_p0
 
         ln_p_ratio = np.log(np.maximum(1e-8, p_1 / p_0[None, :]))
         price_shift = ln_p_ratio @ self.gamma_matrix.T
 
+        delta_exp = ln_x_real - ln_x_real_0[:, None]
+        delta_quad = (
+            (ln_x_real[:, :, None] ** 2) / np.maximum(1e-8, b_p1[None, :, None])
+            - (ln_x_real_0[:, None, None] ** 2) / np.maximum(1e-8, b_p0)
+        )
+
         w_post = (
             w_base[:, None, :]
             + price_shift[None, :, :]
-            + self.beta[None, None, :] * ln_x_real[:, :, None]
-            + (
-                self.lambda_q[None, None, :]
-                / np.maximum(1e-8, b_p1[None, :, None])
-            )
-            * (ln_x_real[:, :, None] ** 2)
+            + self.beta[None, None, :] * delta_exp[:, :, None]
+            + self.lambda_q[None, None, :] * delta_quad
         )
         w_post = np.clip(w_post, 0.005, 0.985)
         w_post /= np.sum(w_post, axis=-1, keepdims=True)

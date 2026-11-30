@@ -23,6 +23,7 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({ onHandoffToTool, onN
   const { language, t } = useLanguage();
   const [articles, setArticles] = useState<Article[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTag, setSelectedTag] = useState<string>('all');
   const [selectedArticleForDrawer, setSelectedArticleForDrawer] = useState<Article | null>(null);
@@ -30,7 +31,7 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({ onHandoffToTool, onN
   useEffect(() => {
     fetchArticles(20, 0)
       .then((data) => setArticles(data))
-      .catch((err) => console.error(err))
+      .catch((err) => setLoadError(err.message || 'Không tải được bài viết.'))
       .finally(() => setLoading(false));
   }, []);
 
@@ -157,7 +158,13 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({ onHandoffToTool, onN
           </div>
         )}
 
-        {!loading && filteredArticles.length === 0 && (
+        {!loading && loadError && (
+          <div className="p-4 border border-red-200 bg-red-50 text-center font-mono text-xs text-red-800">
+            {loadError}
+          </div>
+        )}
+
+        {!loading && !loadError && filteredArticles.length === 0 && (
           <div className="p-12 text-center bg-gray-50 border border-dashed border-gray-300 font-mono text-base text-gray-500">
             null
           </div>

@@ -57,8 +57,8 @@ TAIL_SIGNS = {
     "FX_RESERVES": -1,
     "NPL_RATIO": 1,
     "CREDIT_GROWTH": -1,
-    "CURRENT_ACCOUNT": 1,
-    "FINANCIAL_ACCOUNT": 1,
+    "CURRENT_ACCOUNT": -1,
+    "FINANCIAL_ACCOUNT": -1,
 }
 
 
@@ -127,6 +127,7 @@ class CalibrationBundle:
     loadings: np.ndarray
     a_lags: List[np.ndarray]
     a_comp: np.ndarray
+    var_intercept: np.ndarray
     omega: np.ndarray
     omega_regimes: np.ndarray
     p_chol: np.ndarray
@@ -219,22 +220,33 @@ def _impute_and_standardize(
 
 def _fit_var(
     factors: np.ndarray, lags: int = 5, ridge: float = 1e-4
-) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray]:
+) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray, np.ndarray]:
+    """Fit a ridge-stabilized VAR with an explicit intercept.
+
+    The PCA factors have zero full-sample mean, but dropping the first
+    ``lags`` observations changes the estimation-sample mean.  Omitting the
+    intercept would therefore bias the one-step propagation used to initialise
+    the simulation from the last observed factor state.
+    """
     t, r = factors.shape
     if t <= lags + r + 2:
         lags = max(1, min(lags, max(1, t - 5)))
-    rows = t - lags
     y = factors[lags:]
     x = np.concatenate(
         [factors[lags - lag : t - lag] for lag in range(1, lags + 1)], axis=1
     )
-    # Ridge-stabilized OLS; the intercept is removed because factors are
-    # centered by construction.
-    gram = x.T @ x + ridge * np.eye(x.shape[1])
-    beta = np.linalg.solve(gram, x.T @ y)
-    resid = y - x @ beta
+    x_mean = np.mean(x, axis=0)
+    y_mean = np.mean(y, axis=0)
+    x_centered = x - x_mean[None, :]
+    y_centered = y - y_mean[None, :]
+    # Ridge penalizes slopes only; the intercept is recovered exactly from the
+    # centered means and is not shrunk towards zero.
+    gram = x_centered.T @ x_centered + ridge * np.eye(x.shape[1])
+    beta = np.linalg.solve(gram, x_centered.T @ y_centered)
+    intercept = y_mean - x_mean @ beta
+    resid = y - x @ beta - intercept[None, :]
     a_lags = [beta[(lag - 1) * r : lag * r, :].T for lag in range(1, lags + 1)]
-    return a_lags, resid, beta
+    return a_lags, resid, beta, intercept
 
 
 def _companion(a_lags: List[np.ndarray], r: int, lags: int) -> np.ndarray:
@@ -431,7 +443,7 @@ def calibrate_panel(
     # would make the residual covariance numerically zero, which in turn
     # collapses the particle filter.  The ridge is recorded as part of the
     # reference calibration.
-    a_lags, resid, _ = _fit_var(factors, lags=lags, ridge=0.10)
+    a_lags, resid, _, var_intercept = _fit_var(factors, lags=lags, ridge=0.10)
     effective_lags = len(a_lags)
     a_comp = _companion(a_lags, r, effective_lags)
     # The reference VAR is fitted on PCA levels.  Real annual panels can contain
@@ -449,6 +461,14 @@ def calibrate_panel(
         a_comp = _companion(a_lags, r, effective_lags)
         spectral_radius = float(np.max(np.abs(np.linalg.eigvals(a_comp))))
         stability_shrink_applied = True
+    # When the stability shrink changes the lag coefficients, keep the
+    # estimated unconditional mean by recomputing the intercept from the
+    # post-shrink transition.  Without the shrink this reproduces the OLS
+    # intercept numerically.
+    if stability_shrink_applied:
+        var_intercept = np.linalg.solve(
+            np.eye(r) - np.sum(a_lags, axis=0), np.mean(factors[lags:], axis=0)
+        )
     omega = np.cov(resid.T) + np.eye(r) * 1e-5
     p_trans = np.array([[0.94, 0.06], [0.18, 0.82]], dtype=float)
     regimes, regime_probs, p_trans, omega_regimes = _regime_covariances(
@@ -560,6 +580,7 @@ def calibrate_panel(
         loadings=loadings,
         a_lags=a_lags,
         a_comp=a_comp,
+        var_intercept=var_intercept,
         omega=omega,
         omega_regimes=omega_regimes,
         p_chol=p_chol,
@@ -585,6 +606,7 @@ def calibrate_panel(
             "imputation_policy": "interpolate_inside_median_outside",
             "n_factors": r,
             "var_lags": effective_lags,
+            "var_intercept": [round(float(value), 8) for value in var_intercept],
             "var_companion_spectral_radius": round(float(spectral_radius), 8),
             "var_stability_shrink_applied": bool(stability_shrink_applied),
             "state_dim": int(a_comp.shape[0]),

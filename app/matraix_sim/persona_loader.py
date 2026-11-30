@@ -15,7 +15,17 @@ class PersonaManager:
         """Tải hoặc load từ cache 1,000 persona từ MatrAIx dataset"""
         if os.path.exists(CACHE_FILE):
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                self.personas = json.load(f)
+                cached = json.load(f)
+            # Cached rows are demo personas too.  Re-label them on read so an
+            # old cache cannot silently present synthetic data as observed.
+            self.personas = [
+                {
+                    **persona,
+                    "data_source": "mock",
+                    "is_synthetic": True,
+                }
+                for persona in cached
+            ]
             return self.personas
 
         print("[*] Downloading & Sampling MatrAIx Persona dataset...")
@@ -27,11 +37,13 @@ class PersonaManager:
             # Rút trích các thuộc tính vi mô quan trọng cho bài toán kinh tế
             persona_profile = {
                 "id": len(sampled) + 1,
-                "demographics": row.get("demographics", {}),
-                "income_bracket": row.get("income_bracket", "Medium"),
-                "savings_rate": row.get("savings_rate", 0.15),
-                "price_sensitivity": row.get("price_sensitivity", "High"),
-                "behavioral_traits": row.get("behavioral_traits", {})
+                "demographics": row.get("demographics"),
+                "income_bracket": row.get("income_bracket"),
+                "savings_rate": row.get("savings_rate"),
+                "price_sensitivity": row.get("price_sensitivity"),
+                "behavioral_traits": row.get("behavioral_traits"),
+                "data_source": "mock",
+                "is_synthetic": True,
             }
             sampled.append(persona_profile)
             if len(sampled) >= self.sample_size:

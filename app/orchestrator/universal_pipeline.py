@@ -4,7 +4,7 @@
 # 7 stage:
 #   1. Ingest + Embedding + Dynamic Ontology Induction
 #   2. Multi-model Worker Pool (>= 4 Workers) — Judge không sinh hypothesis
-#   3. Embedding Proximity + Negative Constraints (cả trong Stage 2 lẫn Stage 3)
+#   3. Embedding Proximity + Negative Constraints (chạy đúng một lần)
 #   4. Dual-Critic (Practical + Theoretical) + Dynamic Fuzzy Prolog
 #   5. Multi-Judge Elo Round-Robin + Hybrid Fitness + Agent Evolver crossover
 #   6. Universal Parameter Forcing Sandbox + RepairTicket + HMAC attestation
@@ -12,7 +12,8 @@
 # ============================================================
 import json
 import asyncio
-from typing import List, Dict, Any, Optional
+import math
+from typing import List, Dict, Any, Mapping, Optional, Iterable
 
 from app.core.plugin_registry import hub
 from app.services.embedding_engine import embedding_engine
@@ -41,9 +42,35 @@ def _get(obj: Any, name: str, default: Any = None) -> Any:
 
 
 class UniversalCoScientistPipeline:
-    def __init__(self, key_router: Any, blackboard: Any):
+    def __init__(
+        self,
+        key_router: Any,
+        blackboard: Any,
+        *,
+        theory_context: Optional[Mapping[str, Any]] = None,
+        compiled_memory_path: Optional[str] = None,
+        disable_ingestors: bool = False,
+        disabled_theory_algorithms: Optional[Iterable[str]] = None,
+    ):
         self.router = key_router
         self.bb = blackboard
+        # Explicit per-run context for theory plugins.  No module reads or
+        # writes os.environ, so two concurrent runs cannot overwrite each
+        # other's artifact paths.
+        self.theory_context: Dict[str, Any] = dict(theory_context or {})
+        self.compiled_memory_path = compiled_memory_path
+        self.disable_ingestors = bool(disable_ingestors)
+        # Excluding a plugin is a per-run decision.  Never pop entries from
+        # hub.theory_algorithms: that registry is shared by concurrent runs.
+        self.disabled_theory_algorithms = set(
+            disabled_theory_algorithms or ()
+        )
+
+    def _active_theory_algorithms(self):
+        for name, algorithm in hub.theory_algorithms.items():
+            if name in self.disabled_theory_algorithms:
+                continue
+            yield name, algorithm
 
     # ---------------------------------------------------------
     # STAGE 1 — Automated Ingestion + Embedding + Dynamic Ontology
@@ -55,9 +82,13 @@ class UniversalCoScientistPipeline:
         Phase 1: Nạp dữ liệu tự động qua Ingestor Plugins + Embedding v5 Pro,
         kiểm tra lỗi Search, trích xuất Raw JSON Schema Cluster kèm Dynamic Ontology.
         """
-        # 1. Chạy toàn bộ Ingestor plugin đã đăng ký.
+        # 1. Chạy toàn bộ Ingestor plugin đã đăng ký, trừ khi caller đã cung
+        #    cấp nguyên liệu sống và yêu cầu cô lập (disable_ingestors=True).
+        #    Không bao giờ clear/restore registry toàn cục: hai run song song
+        #    sẽ giẫm lên nhau.
         #    [Appendix A hàng 13 - quyết định user]: nhận cả list và dict.
-        for name, ingest_fn in hub.data_ingestors.items():
+        active_ingestors = {} if self.disable_ingestors else dict(hub.data_ingestors)
+        for name, ingest_fn in active_ingestors.items():
             try:
                 extra_data = await ingest_fn(user_requirement)
                 if isinstance(extra_data, list):
@@ -69,6 +100,9 @@ class UniversalCoScientistPipeline:
                     else:
                         raw_inputs.append(extra_data)
             except Exception:
+                # Ingestor lỗi không được làm hỏng Stage 1; raw_inputs do
+                # caller cung cấp vẫn được dùng và lỗi được ghi nhận qua
+                # ontology/CRAG ở các bước sau.
                 continue
 
         # 2. Embedding filter + CRAG/MMR validation
@@ -192,10 +226,6 @@ class UniversalCoScientistPipeline:
         results = await asyncio.gather(*[run_one(i) for i in range(num_workers)])
         hypotheses = [h for h in results if h]
 
-        # [Appendix A hàng 2 - quyết định user "Cả hai"]: Proximity chạy ngay trong
-        # vòng sinh hypothesis VÀ đồng thời có Stage 3 độc lập.
-        hypotheses = await self.stage3_embedding_proximity(hypotheses)
-
         for hyp in hypotheses:
             await self.bb.add_hypothesis(hyp)
         return hypotheses
@@ -227,18 +257,34 @@ class UniversalCoScientistPipeline:
 
         alive = [h for idx, h in enumerate(hypotheses) if idx not in merged_indices]
 
-        # So khớp với Negative Constraints DB
+        # So khớp với Negative Constraints DB.  Một cảnh báo REQUIRE_REBRANCH
+        # phải thực sự loại hypothesis khỏi vòng đấu; nếu chỉ gắn nhãn rồi vẫn
+        # cho vào Stage 4/5 thì bài học cũ không có tác dụng.
         negatives = await self.bb.get_negative_constraints()
         neg_texts = [str(n.get("lesson_vi", "")) for n in negatives if n.get("lesson_vi")]
         if neg_texts and alive:
+            hyp_texts = [
+                f"{h.get('hypothesis_title_vi', '')}. {h.get('mechanism_vi', '')}"
+                for h in alive
+            ]
             all_vecs = await embedding_engine.get_embeddings_batch(
-                neg_texts + [f"{h.get('hypothesis_title_vi', '')}. {h.get('mechanism_vi', '')}" for h in alive],
+                neg_texts + hyp_texts,
                 input_type="search_document",
             )
-            neg_vecs, hyp_vecs = all_vecs[: len(neg_texts)], all_vecs[len(neg_texts):]
+            if len(all_vecs) != len(neg_texts) + len(hyp_texts):
+                raise RuntimeError(
+                    "Stage 3: embedding trả về sai số vector; không thể kiểm "
+                    "tra Negative Constraints một cách đầy đủ."
+                )
+            neg_vecs = all_vecs[: len(neg_texts)]
+            hyp_vecs = all_vecs[len(neg_texts):]
+            rebranched: List[Dict[str, Any]] = []
             for h, hv in zip(alive, hyp_vecs):
                 if hv is None:
-                    continue
+                    raise RuntimeError(
+                        "Stage 3: thiếu embedding để đối chiếu Negative "
+                        "Constraints; từ chối chạy tiếp với kiểm tra dở dang."
+                    )
                 best = 0.0
                 for nv in neg_vecs:
                     if nv is not None:
@@ -248,6 +294,13 @@ class UniversalCoScientistPipeline:
                         "similarity": round(best, 4),
                         "action": "REQUIRE_REBRANCH",
                     }
+                    h["status"] = "REBRANCH_REQUIRED"
+                    rebranched.append(h)
+            if rebranched:
+                alive = [
+                    h for h in alive
+                    if h.get("status") != "REBRANCH_REQUIRED"
+                ]
         return alive
 
     # ---------------------------------------------------------
@@ -297,9 +350,13 @@ class UniversalCoScientistPipeline:
 
         # 4B. Theoretical Critic: thuật toán rủi ro + đặt ngưỡng Sandbox
         theo_algo_outputs: Dict[str, Any] = {}
-        for algo_name, algo_fn in hub.theory_algorithms.items():
+        for algo_name, algo_fn in self._active_theory_algorithms():
             try:
-                theo_algo_outputs[algo_name] = await algo_fn(hyp_facts)
+                # Per-run context replaces process-wide environment variables.
+                # Plugins declare explicit keyword arguments and ignore extras.
+                theo_algo_outputs[algo_name] = await algo_fn(
+                    hyp_facts, **self.theory_context
+                )
             except Exception as e:
                 theo_algo_outputs[algo_name] = {"error": str(e)}
 
@@ -332,6 +389,7 @@ class UniversalCoScientistPipeline:
             hypothesis_id=hyp_id,
             extracted_facts=clean_facts,
             ontology=cluster.induced_ontology,
+            compiled_memory_path=self.compiled_memory_path,
         )
 
         # [DT §6.5.3] Lỗi phát hiện ở Stage 4 ghi ngay vào Short-Term Negative DB
@@ -568,16 +626,21 @@ class UniversalCoScientistPipeline:
 
         stderr_trace: List[str] = []
         models = self._available_models()
-        used_model: Optional[str] = None
+        used_models: List[str] = []
+        model_history: List[Dict[str, Any]] = []
 
         for attempt in range(1, max_attempts + 1):
-            # Attempt 2: đổi model và nhồi stderr của Attempt 1 vào System Prompt [DT §6.5.2]
-            if attempt == 1:
-                preferred = models[0] if models else None
-            else:
-                alternatives = [m for m in models if m != used_model]
+            # Attempt 1 lets the router apply UCB1.  Attempt 2 requests a
+            # different model and injects the previous stderr [DT §6.5.2].
+            preferred: Optional[str] = None
+            if attempt > 1:
+                alternatives = [m for m in models if m not in used_models]
                 preferred = alternatives[0] if alternatives else None
-            used_model = preferred
+                if preferred is None:
+                    stderr_trace.append(
+                        "MODEL_SWITCH_UNAVAILABLE: không còn model khác trong "
+                        "pool; lần thử này dùng lại model do router chọn."
+                    )
 
             system_prompt = worker_sys
             if attempt > 1:
@@ -599,8 +662,40 @@ class UniversalCoScientistPipeline:
                 )
             except Exception as e:
                 stderr_trace.append(f"LLM call failed: {e}")
+                resolved_model = str(
+                    getattr(self.router, "last_model", "") or ""
+                )
+                model_history.append({
+                    "attempt": attempt,
+                    "preferred_model": preferred,
+                    "resolved_model": resolved_model,
+                    "model_switched": bool(
+                        resolved_model
+                        and model_history
+                        and resolved_model
+                        != model_history[-1].get("resolved_model", "")
+                    ),
+                    "error": f"{type(e).__name__}: {e}",
+                })
+                if resolved_model:
+                    used_models.append(resolved_model)
+                elif preferred:
+                    used_models.append(preferred)
                 continue
 
+            resolved_model = str(getattr(self.router, "last_model", "") or "")
+            used_models.append(resolved_model or preferred or "")
+            model_history.append({
+                "attempt": attempt,
+                "preferred_model": preferred,
+                "resolved_model": resolved_model,
+                "model_switched": bool(
+                    preferred and resolved_model and resolved_model != (
+                        model_history[-1].get("resolved_model", "")
+                        if model_history else ""
+                    )
+                ),
+            })
             data = extract_clean_json(raw)
             code = data.get("python_simulation_code", "")
             if not code:
@@ -643,6 +738,7 @@ class UniversalCoScientistPipeline:
                 },
                 "repair_ticket": repair_ticket,
                 "stderr_trace": stderr_trace,
+                "model_history": model_history,
             }
 
         # DEAD_BRANCH sau 2 lần thất bại + ghi Negative Memory [DT §6.5.2/3]
@@ -660,6 +756,7 @@ class UniversalCoScientistPipeline:
             "sandbox_certificate": None,
             "repair_ticket": repair_ticket,
             "stderr_trace": stderr_trace,
+            "model_history": model_history,
         }
 
     # ---------------------------------------------------------
@@ -710,7 +807,9 @@ class UniversalCoScientistPipeline:
                     0.5 * norm_elo + 0.5 * entry["fuzzy_logic_score"], 4
                 )
 
-        compiler = NegativeMemoryCompiler()
+        compiler = NegativeMemoryCompiler(
+            compiled_memory_path=self.compiled_memory_path
+        )
         constraints = await self.bb.get_negative_constraints()
         compiled = compiler.compile_to_long_term(domain_tag, constraints)
 
@@ -764,11 +863,23 @@ class UniversalCoScientistPipeline:
         """[§10] Kiểm tra phổ quát mọi tham số định lượng Sandbox in ra."""
         try:
             payload = json.loads(stdout_str.strip().splitlines()[-1])
-            metrics = payload.get("computed_metrics", {})
+            if not isinstance(payload, dict):
+                return False
+            # The sandbox contract requires the simulator to assert success.
+            # Exit code 0 alone is not proof that the bound check ran.
+            if payload.get("passed") is not True:
+                return False
+            if payload.get("all_bounds_satisfied") is not True:
+                return False
+            metrics = payload.get("computed_metrics")
+            if not isinstance(metrics, dict):
+                return False
             for b in bounds:
                 if b.metric_name not in metrics:
                     return False
                 val = float(metrics[b.metric_name])
+                if not math.isfinite(val):
+                    return False
                 if b.operator == "<=" and not (val <= b.threshold_value):
                     return False
                 if b.operator == ">=" and not (val >= b.threshold_value):
@@ -787,7 +898,9 @@ class UniversalCoScientistPipeline:
         models: List[str] = []
         for e in endpoints:
             name = getattr(e, "model", None)
-            if name and name not in models:
+            if not name or name in models:
+                continue
+            if getattr(e, "available", lambda: True)():
                 models.append(name)
         return models
 
@@ -804,14 +917,9 @@ class UniversalCoScientistPipeline:
                 models.append(name)
             if len(models) >= count:
                 break
-        if len(models) < count:
-            # Fallback: chấp nhận mọi model còn sống (vẫn khác model Judge khác)
-            for e in endpoints:
-                name = getattr(e, "model", None)
-                if name and name not in models:
-                    models.append(name)
-                if len(models) >= count:
-                    break
+        # Không fallback sang model đang là Worker: vi phạm Role Isolation sẽ
+        # làm điểm Judge không còn giá trị.  Nếu thiếu model, trả danh sách
+        # ngắn và để router từ chối thay vì âm thầm dùng lại model Worker.
         return models
 
     # ---------------------------------------------------------
@@ -828,9 +936,14 @@ class UniversalCoScientistPipeline:
         # Stage 1
         cluster = await self.stage1_ingest_and_structure(query, raw_sources, domain_tag)
 
-        # Stage 2 (đã gồm Proximity) + Stage 3 độc lập
+        # Stage 2 generates; Stage 3 runs proximity/negative-memory exactly once.
         hypotheses = await self.stage2_workers_gen(query, cluster)
         hypotheses = await self.stage3_embedding_proximity(hypotheses)
+        if not hypotheses:
+            raise RuntimeError(
+                "Stage 3 loại toàn bộ hypothesis (trùng lặp hoặc vi phạm "
+                "Negative Constraints); không có nhánh nào để đánh giá."
+            )
 
         # Stage 4 — chạy song song cho toàn bộ hypothesis
         reports_list = await asyncio.gather(
